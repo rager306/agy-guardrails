@@ -1,0 +1,20 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-guardrails",
+  "displayName": "AGY Guardrails",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "description": "Zero-dependency PreToolUse safety net for Antigravity: blocks secret/PEM leaks, escalates destructive commands and dirty-file/large-shrink overwrites, conservatively bounds noisy CLI output via overwrite, and provides an offline /guardrails workspace scanner.",
+  "suggestedPrompts": [
+    "Run /guardrails scan on this workspace for secrets, private keys, and sensitive paths",
+    "Check /guardrails status and active PreToolUse policy for this workspace"
+  ],
+  "author": {
+    "name": "Aleksei Podolinnyi",
+    "url": "https://github.com/rager306"
+  },
+  "homepage": "https://github.com/rager306/agy-guardrails",
+  "repository": "https://github.com/rager306/agy-guardrails",
+  "license": "MIT",
+  "keywords": ["guardrails", "security", "pretooluse", "secrets", "safety", "zero-dep"]
+}

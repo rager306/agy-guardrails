@@ -1,0 +1,253 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { getGuardrailsStatus, loadExtraRules, parseCliArgs, scanWorkspace } from "../scripts/guard-cli.mjs";
+import { handlePreToolUse } from "../scripts/guard-hook.mjs";
+import { isSensitiveTargetPath, loadPolicy, rewriteNoisyCommand, scanTextForSecrets } from "../scripts/guard-lib.mjs";
+
+test("secret leak gate blocks PEM headers and provider tokens while honoring scoped guardrails-ignore", () => {
+  const fakeTok = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
+  const pemHdr = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+
+  assert.equal(scanTextForSecrets(`const tok = "${fakeTok}";`).length, 1);
+  assert.equal(scanTextForSecrets(`const tok = "${fakeTok}"; // guardrails-ignore(provider-token)`).length, 0);
+  assert.equal(scanTextForSecrets(`const tok = "${fakeTok}"; // guardrails-ignore(other-rule)`).length, 1);
+  assert.equal(scanTextForSecrets(pemHdr).length, 1);
+
+  const deniedWrite = handlePreToolUse(
+    { toolCall: { name: "write_file", args: { Path: "a.js", Content: `const k = "${fakeTok}";` } } },
+    {},
+  );
+  assert.equal(deniedWrite.decision, "deny");
+  assert.match(deniedWrite.reason, /provider-token/);
+
+  const deniedCmd = handlePreToolUse(
+    { toolCall: { name: "run_command", args: { CommandLine: `curl -H "Authorization: Bearer ${fakeTok}XYZ"` } } },
+    {},
+  );
+  assert.equal(deniedCmd.decision, "deny");
+
+  // audit & off modes pass through with explicit decision:"allow"
+  assert.deepEqual(
+    handlePreToolUse(
+      { toolCall: { name: "write_file", args: { Path: "a.js", Content: `const k = "${fakeTok}";` } } },
+      { AGY_GUARDRAILS_MODE: "audit" },
+    ),
+    { decision: "allow" },
+  );
+});
+
+test("sensitive files and destructive commands escalate to force_ask while safe calls allow/overwrite", () => {
+  assert.equal(isSensitiveTargetPath("/repo/.env"), true);
+  assert.equal(isSensitiveTargetPath("/repo/.env.production"), true);
+  assert.equal(isSensitiveTargetPath("/repo/.env.example"), false);
+  assert.equal(isSensitiveTargetPath("/repo/certs/server.pem"), true);
+
+  const envWrite = handlePreToolUse(
+    { toolCall: { name: "write_file", args: { Path: "/repo/.env.local", Content: "PORT=3000" } } },
+    {},
+  );
+  assert.equal(envWrite.decision, "force_ask");
+
+  const rmCmd = handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./build" } } }, {});
+  assert.equal(rmCmd.decision, "force_ask");
+  assert.match(rmCmd.reason, /rm-rf-danger/);
+
+  const pushForce = handlePreToolUse(
+    { toolCall: { name: "run_command", args: { CommandLine: "git push origin main --force" } } },
+    {},
+  );
+  assert.equal(pushForce.decision, "force_ask");
+  assert.match(pushForce.reason, /git-force-push/);
+
+  // Conservative noisy-command overwrite
+  assert.equal(rewriteNoisyCommand("gh run watch 123")?.command, "gh run watch 123 --compact");
+  assert.equal(rewriteNoisyCommand("rg foo src/")?.command, "rg --max-count 80 foo src/");
+  assert.equal(rewriteNoisyCommand("rg -c foo src/"), null);
+  assert.equal(rewriteNoisyCommand("rg foo src/ | head -n 20"), null);
+
+  assert.deepEqual(
+    handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: "gh run watch 42" } } }, {}),
+    { decision: "allow", overwrite: { CommandLine: "gh run watch 42 --compact" } },
+  );
+  assert.deepEqual(
+    handlePreToolUse(
+      { toolCall: { name: "run_command", args: { CommandLine: "gh run watch 42" } } },
+      { AGY_GUARDRAILS_REWRITE: "0" },
+    ),
+    { decision: "allow" },
+  );
+
+  // Audit mode must NOT rewrite; passDecision:"ask" must be preserved on rewrite
+  assert.deepEqual(
+    handlePreToolUse(
+      { toolCall: { name: "run_command", args: { CommandLine: "gh run watch 42" } } },
+      { AGY_GUARDRAILS_MODE: "audit" },
+    ),
+    { decision: "allow" },
+  );
+  assert.deepEqual(
+    handlePreToolUse(
+      { toolCall: { name: "run_command", args: { CommandLine: "gh run watch 42" } } },
+      { AGY_GUARDRAILS_PASS_DECISION: "ask" },
+    ),
+    { decision: "ask", overwrite: { CommandLine: "gh run watch 42 --compact" } },
+  );
+
+  // Secret deny takes precedence over sensitive-file force_ask; disk-destructive & git -C & quoted benign commands
+  const pemHdr = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+  const secretIntoEnv = handlePreToolUse(
+    { toolCall: { name: "write_file", args: { Path: "/repo/.env/.", Content: pemHdr } } },
+    {},
+  );
+  assert.equal(secretIntoEnv.decision, "deny");
+  assert.equal(
+    handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: "dd if=/dev/zero of=/dev/sda" } } }, {})
+      .decision,
+    "force_ask",
+  );
+  assert.equal(
+    handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: "format C: /Q" } } }, {}).decision,
+    "force_ask",
+  );
+  assert.equal(
+    handlePreToolUse(
+      { toolCall: { name: "run_command", args: { CommandLine: "git -C /repo push origin main --force" } } },
+      {},
+    ).decision,
+    "force_ask",
+  );
+  assert.equal(
+    handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: 'rg "DROP TABLE" tests/' } } }, {})
+      .decision,
+    "allow",
+  );
+});
+
+test("anti-clobber escalates large-shrink and git-dirty overwrites to force_ask", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-guard-clobber-"));
+  try {
+    const file = path.join(tmp, "app.mjs");
+    fs.writeFileSync(file, Array.from({ length: 20 }, (_, i) => `export const v${i} = ${i};`).join("\n"), "utf8");
+
+    // Large shrink (>50% drop) -> force_ask
+    const shrinkRes = handlePreToolUse(
+      {
+        workspacePaths: [tmp],
+        toolCall: { name: "write_file", args: { Path: file, Overwrite: true, Content: "export const v0 = 0;\n" } },
+      },
+      {},
+    );
+    assert.equal(shrinkRes.decision, "force_ask");
+    assert.match(shrinkRes.reason, /large-shrink-overwrite/);
+
+    // Empty-content overwrite (100% truncation) must also trigger anti-clobber
+    const emptyTruncRes = handlePreToolUse(
+      {
+        workspacePaths: [tmp],
+        toolCall: { name: "write_file", args: { Path: file, Overwrite: true, Content: "" } },
+      },
+      {},
+    );
+    assert.equal(emptyTruncRes.decision, "force_ask");
+    assert.match(emptyTruncRes.reason, /large-shrink-overwrite/);
+
+    // Same-size overwrite in non-git dir -> allow
+    const safeRes = handlePreToolUse(
+      {
+        workspacePaths: [tmp],
+        toolCall: {
+          name: "write_file",
+          args: {
+            Path: file,
+            Overwrite: true,
+            Content: Array.from({ length: 18 }, (_, i) => `export const v${i} = ${i};`).join("\n"),
+          },
+        },
+      },
+      {},
+    );
+    assert.deepEqual(safeRes, { decision: "allow" });
+
+    // Git-dirty overwrite -> force_ask
+    spawnSync("git", ["init"], { cwd: tmp, windowsHide: true });
+    spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: tmp, windowsHide: true });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: tmp, windowsHide: true });
+    spawnSync("git", ["add", "app.mjs"], { cwd: tmp, windowsHide: true });
+    spawnSync("git", ["commit", "-m", "init"], { cwd: tmp, windowsHide: true });
+    fs.appendFileSync(file, "\nexport const manualEdit = true;\n", "utf8");
+
+    const dirtyRes = handlePreToolUse(
+      {
+        workspacePaths: [tmp],
+        toolCall: {
+          name: "write_file",
+          args: {
+            Path: file,
+            Overwrite: true,
+            Content: Array.from({ length: 20 }, (_, i) => `export const v${i} = ${i};`).join("\n"),
+          },
+        },
+      },
+      {},
+    );
+    assert.equal(dirtyRes.decision, "force_ask");
+    assert.match(dirtyRes.reason, /dirty-file-overwrite/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("offline CLI scan supports --extra-rules and status detects overlapping workflow-hygiene-command-guard", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-guard-cli-"));
+  try {
+    const ws = path.join(tmp, "repo");
+    const geminiHome = path.join(tmp, ".gemini");
+    fs.mkdirSync(path.join(geminiHome, "config"), { recursive: true });
+    fs.mkdirSync(path.join(ws, ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".agents", "guardrails.json"), JSON.stringify({ passDecision: "ask" }), "utf8");
+    fs.writeFileSync(path.join(ws, "src.js"), "const secret = 'CUSTOM_INTERNAL_TOKEN_999';\n", "utf8");
+    fs.writeFileSync(path.join(ws, ".env"), "SECRET=1\n", "utf8");
+
+    const extraPath = path.join(tmp, "extra.json");
+    fs.writeFileSync(
+      extraPath,
+      JSON.stringify([
+        { id: "custom-tok", pattern: "CUSTOM_INTERNAL_TOKEN_\\d+", flags: "gi", message: "Custom token" },
+      ]),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(ws, "src2.js"),
+      "const a = 'CUSTOM_INTERNAL_TOKEN_111';\nconst b = 'CUSTOM_INTERNAL_TOKEN_222';\n",
+      "utf8",
+    );
+
+    const extraRules = loadExtraRules(extraPath);
+    const report = scanWorkspace(ws, { extraRules });
+    const ids = new Set(report.findings.map((f) => f.ruleId));
+    assert.equal(ids.has("custom-tok"), true);
+    assert.equal(report.findings.filter((f) => f.ruleId === "custom-tok").length, 3);
+    assert.equal(ids.has("sensitive-file"), true);
+
+    // Overlap detection
+    fs.writeFileSync(
+      path.join(geminiHome, "config", "hooks.json"),
+      JSON.stringify({ "workflow-hygiene-command-guard": { PreToolUse: [] } }),
+      "utf8",
+    );
+    const st = getGuardrailsStatus(ws, { env: { GEMINI_HOME: geminiHome, HOME: tmp }, homeDir: tmp });
+    assert.equal(st.policy.passDecision, "ask");
+    assert.equal(st.overlappingCommandGuard, true);
+    assert.equal(st.warnings.length, 1);
+
+    assert.equal(loadPolicy(ws, { AGY_GUARDRAILS_PASS_DECISION: "allow" }).passDecision, "allow");
+    assert.match(parseCliArgs(["--bogus"]).error, /Unknown option/);
+    assert.match(parseCliArgs(["--extra-rules"]).error, /Missing value/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+/**
+ * Offline workspace secret/safety scanner and policy status CLI (`agy-guardrails`).
+ * Supports declarative `--extra-rules <json>` so private wrappers can extend
+ * rules without duplicating scanning logic or leaking private names.
+ */
+
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  attachStdoutEpipeHandler,
+  isLikelyBinaryFile,
+  isSensitiveTargetPath,
+  loadPolicy,
+  readJsonFileSafe,
+  readPluginVersion,
+  resolveGeminiConfigDir,
+  scanTextForSecrets,
+  stripBom,
+} from "./guard-lib.mjs";
+
+const PLUGIN_VERSION = readPluginVersion(import.meta.url);
+const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
+
+function listWorkspaceFiles(wsRoot) {
+  const gitRes = spawnSync(
+    "git",
+    ["-C", wsRoot, "-c", "core.quotepath=false", "ls-files", "-z", "-co", "--exclude-standard"],
+    {
+      encoding: "utf8",
+      timeout: 5000,
+      windowsHide: true,
+    },
+  );
+  if (gitRes.status === 0 && !gitRes.error) {
+    return String(gitRes.stdout || "")
+      .split("\0")
+      .filter(Boolean)
+      .map((rel) => path.resolve(wsRoot, rel))
+      .filter((abs) => {
+        try {
+          return fs.existsSync(abs) && fs.lstatSync(abs).isFile();
+        } catch {
+          return false;
+        }
+      });
+  }
+
+  const out = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (!SKIP_DIRS.has(ent.name)) walk(full);
+      } else if (ent.isFile()) {
+        out.push(full);
+      }
+    }
+  };
+  walk(wsRoot);
+  return out;
+}
+
+export function loadExtraRules(extraRulesPath) {
+  if (!extraRulesPath) return [];
+  const raw = readJsonFileSafe(path.resolve(extraRulesPath));
+  if (!Array.isArray(raw)) {
+    throw new Error(`Invalid extra rules JSON (expected array): ${extraRulesPath}`);
+  }
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item.id !== "string" || typeof item.pattern !== "string") continue;
+    const safeFlags = String(item.flags || "").replace(/[gy]/g, "");
+    out.push({
+      id: item.id,
+      severity: item.severity || "HIGH",
+      regex: new RegExp(item.pattern, safeFlags),
+      message: item.message || item.id,
+    });
+  }
+  return out;
+}
+
+export function scanWorkspace(wsRoot, opts = {}) {
+  const absRoot = path.resolve(wsRoot);
+  const policy = loadPolicy(absRoot, opts.env ?? process.env);
+  const extraRules = Array.isArray(opts.extraRules) ? opts.extraRules : [];
+  const files = listWorkspaceFiles(absRoot);
+  const findings = [];
+  let scannedFiles = 0;
+
+  for (const absFile of files) {
+    const rel = path.relative(absRoot, absFile).replace(/\\/g, "/");
+    if (policy.guardSensitiveFiles && isSensitiveTargetPath(rel, policy.sensitiveFilePatterns)) {
+      findings.push({
+        file: rel,
+        line: 1,
+        ruleId: "sensitive-file",
+        severity: "WARN",
+        message: `Sensitive credential/env file present in workspace: ${rel}`,
+      });
+    }
+    let st;
+    try {
+      st = fs.statSync(absFile);
+    } catch {
+      continue;
+    }
+    if (st.size === 0 || st.size > 1024 * 1024 || isLikelyBinaryFile(absFile)) continue;
+    let raw;
+    try {
+      raw = stripBom(fs.readFileSync(absFile, "utf8"));
+    } catch {
+      continue;
+    }
+    scannedFiles += 1;
+    for (const hit of scanTextForSecrets(raw, extraRules)) {
+      findings.push({ file: rel, ...hit });
+    }
+  }
+
+  return {
+    pluginVersion: PLUGIN_VERSION,
+    workspace: absRoot,
+    scannedFiles,
+    findingsCount: findings.length,
+    findings,
+  };
+}
+
+export function getGuardrailsStatus(wsRoot, opts = {}) {
+  const absRoot = path.resolve(wsRoot);
+  const env = opts.env ?? process.env;
+  const policy = loadPolicy(absRoot, env);
+  const globalHooksPath = path.join(resolveGeminiConfigDir({ env, homeDir: opts.homeDir }), "hooks.json");
+  const globalHooks = readJsonFileSafe(globalHooksPath);
+  const overlappingCommandGuard = Boolean(globalHooks?.["workflow-hygiene-command-guard"]);
+
+  return {
+    pluginVersion: PLUGIN_VERSION,
+    workspace: absRoot,
+    policy,
+    overlappingCommandGuard,
+    warnings: overlappingCommandGuard
+      ? [
+          "Global `workflow-hygiene-command-guard` is installed in hooks.json; disable one noisy-command rewriter (`AGY_GUARDRAILS_REWRITE=0` or uninstall `workflow-hygiene-command-guard`) to avoid duplicate PreToolUse rewrites.",
+        ]
+      : [],
+  };
+}
+
+export function parseCliArgs(argv) {
+  const opts = {
+    cmd: "",
+    workspace: process.cwd(),
+    extraRulesPath: "",
+    json: false,
+    strict: false,
+    help: false,
+    error: "",
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === "--help" || a === "-h") opts.help = true;
+    else if (a === "--json") opts.json = true;
+    else if (a === "--strict") opts.strict = true;
+    else if (a === "--workspace") {
+      if (i + 1 >= argv.length) {
+        opts.error = "Missing value for --workspace";
+        return opts;
+      }
+      opts.workspace = argv[++i];
+    } else if (a === "--extra-rules") {
+      if (i + 1 >= argv.length) {
+        opts.error = "Missing value for --extra-rules";
+        return opts;
+      }
+      opts.extraRulesPath = argv[++i];
+    } else if (a.startsWith("-")) {
+      opts.error = `Unknown option: ${a}`;
+      return opts;
+    } else if (!opts.cmd) {
+      opts.cmd = a;
+    } else {
+      opts.error = `Unexpected argument: ${a}`;
+      return opts;
+    }
+  }
+  if (!opts.cmd) opts.cmd = "scan";
+  if (!opts.help && !["scan", "status"].includes(opts.cmd)) {
+    opts.error = `Unknown command: ${opts.cmd}`;
+  }
+  return opts;
+}
+
+export function runCli(argv = process.argv.slice(2)) {
+  attachStdoutEpipeHandler();
+  const opts = parseCliArgs(argv);
+  if (opts.help) {
+    process.stdout.write(
+      "Usage: node scripts/guard-cli.mjs <scan|status> [--workspace <dir>] [--extra-rules <file.json>] [--json] [--strict]\n",
+    );
+    return 0;
+  }
+  if (opts.error) {
+    process.stderr.write(`Error: ${opts.error}\n`);
+    return 2;
+  }
+
+  if (opts.cmd === "status") {
+    const st = getGuardrailsStatus(opts.workspace);
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(st, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `AGY Guardrails (agy-guardrails@${st.pluginVersion}) — mode: ${st.policy.mode}, passDecision: ${st.policy.passDecision}, rewrite: ${st.policy.rewriteNoisyCommands}\n`,
+      );
+      for (const w of st.warnings) process.stdout.write(`[WARN] ${w}\n`);
+    }
+    return 0;
+  }
+
+  let extraRules = [];
+  try {
+    extraRules = loadExtraRules(opts.extraRulesPath);
+  } catch (err) {
+    process.stderr.write(`Error: ${err.message}\n`);
+    return 2;
+  }
+  const absWs = path.resolve(opts.workspace);
+  if (!fs.existsSync(absWs) || !fs.statSync(absWs).isDirectory()) {
+    process.stderr.write(`Error: Workspace directory not found: ${absWs}\n`);
+    return 2;
+  }
+  const report = scanWorkspace(absWs, { extraRules });
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    process.stdout.write(
+      `AGY Guardrails Scan (agy-guardrails@${report.pluginVersion}) — scanned ${report.scannedFiles} file(s), findings: ${report.findingsCount}\n`,
+    );
+    for (const f of report.findings) {
+      process.stdout.write(`[${f.severity}] (${f.ruleId}) ${f.file}:${f.line} — ${f.message}\n`);
+    }
+  }
+  return opts.strict && report.findingsCount > 0 ? 1 : 0;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  process.exitCode = runCli();
+}
