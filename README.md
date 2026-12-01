@@ -37,5 +37,7 @@ agy plugin install https://github.com/rager306/agy-guardrails
 ```bash
 biome ci --error-on-warnings .
 node --test tests/*.test.mjs
-agy plugin validate --strict .
+agy plugin validate .
+# On agy >= 1.5, you can also fail on warnings with:
+# agy plugin validate . --strict
 ```
