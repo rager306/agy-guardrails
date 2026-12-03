@@ -12,6 +12,7 @@ import {
   checkDirtyOrLargeShrink,
   isSensitiveTargetPath,
   loadPolicy,
+  matchDenyPattern,
   matchDestructiveCommand,
   readPluginVersion,
   rewriteNoisyCommand,
@@ -64,6 +65,16 @@ export function handlePreToolUse(payload, env = process.env) {
     const targetAbs = rawTarget ? path.resolve(wsRoot || ".", rawTarget) : "";
     const content = collectWriteText(toolName, args);
 
+    if (policy.denyPaths.length > 0 && targetAbs && isSensitiveTargetPath(targetAbs, policy.denyPaths, wsRoot)) {
+      if (enforce) {
+        return {
+          decision: "deny",
+          reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked write to denied path (${path.basename(targetAbs)}) per .agents/guardrails.json denyPaths.`,
+        };
+      }
+      return pass;
+    }
+
     if (policy.blockSecrets && content) {
       const hits = scanTextForSecrets(content);
       if (hits.length > 0 && enforce) {
@@ -103,6 +114,16 @@ export function handlePreToolUse(payload, env = process.env) {
   if (toolName === "run_command") {
     const cmd = typeof args?.CommandLine === "string" ? args.CommandLine : "";
     if (!cmd.trim()) return pass;
+
+    if (policy.denyCommands.length > 0) {
+      const deniedPat = matchDenyPattern(cmd, policy.denyCommands);
+      if (deniedPat && enforce) {
+        return {
+          decision: "deny",
+          reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked command matching .agents/guardrails.json denyCommands (${deniedPat}).`,
+        };
+      }
+    }
 
     if (policy.blockSecrets) {
       const hits = scanTextForSecrets(cmd);

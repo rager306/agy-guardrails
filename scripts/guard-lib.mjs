@@ -17,7 +17,10 @@ export const DEFAULT_POLICY = Object.freeze({
   guardDirtyOverwrite: true,
   clobberShrinkRatio: 0.5,
   clobberMinExistingLines: 8,
+  clobberLargeFileLines: 500,
   rewriteNoisyCommands: true,
+  denyCommands: Object.freeze([]),
+  denyPaths: Object.freeze([]),
   sensitiveFilePatterns: Object.freeze([
     "(?:^|/)\\.env(?:\\.(?!example$|sample$|template$)[^/]+)?$",
     "(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)$",
@@ -212,6 +215,21 @@ export function loadPolicy(wsRoot = "", env = process.env) {
   const clobberMinExistingLines =
     Number.isFinite(rawMinLines) && rawMinLines >= 2 ? Math.floor(rawMinLines) : DEFAULT_POLICY.clobberMinExistingLines;
 
+  const envLargeLines = String(env.AGY_GUARDRAILS_LARGE_OVERWRITE_LINES ?? "").trim();
+  const rawLargeLines = Number(envLargeLines !== "" ? envLargeLines : repoCfg?.clobberLargeFileLines);
+  const clobberLargeFileLines =
+    Number.isFinite(rawLargeLines) && rawLargeLines >= 0
+      ? Math.floor(rawLargeLines)
+      : DEFAULT_POLICY.clobberLargeFileLines;
+
+  const denyCommands = Array.isArray(repoCfg?.denyCommands)
+    ? repoCfg.denyCommands.filter((s) => typeof s === "string" && s.trim())
+    : [];
+
+  const denyPaths = Array.isArray(repoCfg?.denyPaths)
+    ? repoCfg.denyPaths.filter((s) => typeof s === "string" && s.trim())
+    : [];
+
   const sensitiveFilePatterns =
     Array.isArray(repoCfg?.sensitiveFilePatterns) && repoCfg.sensitiveFilePatterns.length > 0
       ? repoCfg.sensitiveFilePatterns.filter((s) => typeof s === "string" && s.trim())
@@ -244,12 +262,15 @@ export function loadPolicy(wsRoot = "", env = process.env) {
     ),
     clobberShrinkRatio,
     clobberMinExistingLines,
+    clobberLargeFileLines,
     rewriteNoisyCommands: parseBoolEnv(
       env.AGY_GUARDRAILS_REWRITE,
       typeof repoCfg?.rewriteNoisyCommands === "boolean"
         ? repoCfg.rewriteNoisyCommands
         : DEFAULT_POLICY.rewriteNoisyCommands,
     ),
+    denyCommands,
+    denyPaths,
     sensitiveFilePatterns,
   };
 }
@@ -308,12 +329,22 @@ export function scanTextForSecrets(text, extraRules = []) {
   return findings;
 }
 
-export function isSensitiveTargetPath(targetPath, patterns = DEFAULT_POLICY.sensitiveFilePatterns) {
+export function isSensitiveTargetPath(targetPath, patterns = DEFAULT_POLICY.sensitiveFilePatterns, wsRoot = "") {
   const raw = String(targetPath || "").trim();
   if (!raw) return false;
-  const candidates = new Set([raw.replace(/\\/g, "/"), path.resolve(raw).replace(/\\/g, "/")]);
+  const absResolved = path.resolve(raw);
+  const candidates = new Set([raw.replace(/\\/g, "/"), absResolved.replace(/\\/g, "/")]);
   if (!(process.platform === "win32" && isWslUncPath(raw))) {
-    candidates.add(canonicalizePath(raw).replace(/\\/g, "/"));
+    const canon = canonicalizePath(raw);
+    candidates.add(canon.replace(/\\/g, "/"));
+    if (wsRoot && !(process.platform === "win32" && isWslUncPath(wsRoot))) {
+      const rel = path.relative(canonicalizePath(wsRoot), canon).replace(/\\/g, "/");
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) candidates.add(rel);
+    }
+  }
+  if (wsRoot) {
+    const relRaw = path.relative(path.resolve(wsRoot), absResolved).replace(/\\/g, "/");
+    if (relRaw && !relRaw.startsWith("..") && !path.isAbsolute(relRaw)) candidates.add(relRaw);
   }
   for (const norm of candidates) {
     for (const pat of patterns) {
@@ -340,7 +371,7 @@ function stripQuotedSegments(cmd) {
         else i += 1;
       }
       if (i < cmd.length) i += 1;
-      out += " ";
+      out += " __Q__ ";
     } else {
       out += ch;
       i += 1;
@@ -362,6 +393,20 @@ export function matchDestructiveCommand(cmd) {
     const target =
       rule.id === "sql-destructive" && /\b(?:psql|mysql|sqlite3|sqlcmd|duckdb)\b/i.test(unquoted) ? raw : unquoted;
     if (rule.regex.test(target)) return rule;
+  }
+  return null;
+}
+
+export function matchDenyPattern(text, patterns = []) {
+  const raw = String(text || "").trim();
+  if (!raw || !Array.isArray(patterns) || patterns.length === 0) return null;
+  for (const pat of patterns) {
+    if (typeof pat !== "string" || !pat.trim()) continue;
+    try {
+      if (new RegExp(pat, "i").test(raw)) return pat;
+    } catch {
+      // ignore invalid user regex
+    }
   }
   return null;
 }
@@ -391,6 +436,13 @@ export function checkDirtyOrLargeShrink(targetPath, newContent, policy = DEFAULT
     return {
       code: "large-shrink-overwrite",
       reason: `Overwriting ${path.basename(abs)} shrinks content from ${oldLines} to ${newLines} non-empty lines (> ${Math.round(policy.clobberShrinkRatio * 100)}% drop).`,
+    };
+  }
+  const largeThreshold = policy.clobberLargeFileLines ?? DEFAULT_POLICY.clobberLargeFileLines;
+  if (largeThreshold > 0 && oldLines >= largeThreshold) {
+    return {
+      code: "large-file-full-overwrite",
+      reason: `Full overwrite targets large file ${path.basename(abs)} (${oldLines} non-empty lines >= ${largeThreshold}); prefer targeted edit_file diffs.`,
     };
   }
 
@@ -530,6 +582,15 @@ export function rewriteNoisyCommand(rawCmd) {
       )
     ) {
       return { command: `grep -m 80 ${grepMatch[1]}`, reason: "grep_max_count" };
+    }
+    return null;
+  }
+
+  const gitLog = /^git(?:\s+-C\s+\S+)?\s+log(?:\s+(.*))?$/.exec(cmd);
+  if (gitLog) {
+    const opts = extractOptionText(gitLog[1] || "");
+    if (!/(?:^|\s)(?:-n\S*|-\d+|--max-count(?:=\S*)?|--help|-h)(?:\s|$)/.test(opts)) {
+      return { command: insertFlagBeforeDashDash(cmd, "-n 40"), reason: "git_log_max_count" };
     }
     return null;
   }

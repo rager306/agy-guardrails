@@ -196,6 +196,80 @@ test("anti-clobber escalates large-shrink and git-dirty overwrites to force_ask"
     );
     assert.equal(dirtyRes.decision, "force_ask");
     assert.match(dirtyRes.reason, /dirty-file-overwrite/);
+
+    // Large-file full overwrite (>=500 lines) -> force_ask even when line count stays constant
+    const bigFile = path.join(tmp, "large.mjs");
+    const bigBody = Array.from({ length: 520 }, (_, i) => `export const row${i} = ${i};`).join("\n");
+    fs.writeFileSync(bigFile, bigBody, "utf8");
+    const bigOverwrite = handlePreToolUse(
+      {
+        workspacePaths: [tmp],
+        toolCall: { name: "write_file", args: { Path: bigFile, Overwrite: true, Content: bigBody } },
+      },
+      {},
+    );
+    assert.equal(bigOverwrite.decision, "force_ask");
+    assert.match(bigOverwrite.reason, /large-file-full-overwrite/);
+
+    // Declarative denyCommands / denyPaths in .agents/guardrails.json + git log rewrite
+    fs.mkdirSync(path.join(tmp, ".agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, ".agents", "guardrails.json"),
+      JSON.stringify({ denyCommands: ["\\bterraform\\s+destroy\\b"], denyPaths: ["(?:^|/)prod-secrets\\.json$"] }),
+      "utf8",
+    );
+    assert.equal(
+      handlePreToolUse(
+        {
+          workspacePaths: [tmp],
+          toolCall: { name: "run_command", args: { CommandLine: "terraform destroy -auto-approve" } },
+        },
+        {},
+      ).decision,
+      "deny",
+    );
+    assert.equal(
+      handlePreToolUse(
+        {
+          workspacePaths: [tmp],
+          toolCall: { name: "write_file", args: { Path: path.join(tmp, "prod-secrets.json"), Content: "{}" } },
+        },
+        {},
+      ).decision,
+      "deny",
+    );
+    assert.equal(
+      handlePreToolUse(
+        {
+          workspacePaths: [tmp],
+          toolCall: { name: "run_command", args: { CommandLine: 'git -C "/my repo" push origin main --force' } },
+        },
+        {},
+      ).decision,
+      "force_ask",
+      "Quoted -C path must not bypass git-force-push detection",
+    );
+    fs.writeFileSync(
+      path.join(tmp, ".agents", "guardrails.json"),
+      JSON.stringify({
+        denyCommands: ["\\bterraform\\s+destroy\\b"],
+        denyPaths: ["^secrets/", "^prod-secrets\\.json$"],
+      }),
+      "utf8",
+    );
+    assert.equal(
+      handlePreToolUse(
+        {
+          workspacePaths: [tmp],
+          toolCall: { name: "write_file", args: { Path: path.join(tmp, "secrets", "prod.yaml"), Content: "x: 1" } },
+        },
+        {},
+      ).decision,
+      "deny",
+      "Workspace-relative anchored denyPaths must match",
+    );
+    assert.equal(rewriteNoisyCommand("git log --oneline")?.command, "git log --oneline -n 40");
+    assert.equal(rewriteNoisyCommand("git log -n 10 --oneline"), null);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
