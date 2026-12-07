@@ -74,6 +74,11 @@ test("plugin.json, hooks.json, biome.json, and SKILL.md adhere to 1x quota and c
   // biome-ignore lint/suspicious/noTemplateCurlyInString: intentional check for disallowed placeholder
   assert.equal(hooksRaw.includes("${PLUGIN_ROOT}"), false);
   assert.equal(hooksRaw.includes("python3"), false);
+  assert.equal(
+    hooksRaw.includes(".agents"),
+    false,
+    "Hooks loader must not fall back to untrusted workspace .agents/plugins",
+  );
 
   const biome = JSON.parse(stripBom(fs.readFileSync(path.join(ROOT, "biome.json"), "utf8")));
   assert.equal(

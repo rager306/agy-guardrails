@@ -325,3 +325,150 @@ test("offline CLI scan supports --extra-rules and status detects overlapping wor
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v0.3.0 config-protection, git-hook-bypass, passive heredoc filtering, profiles, and disabledRules", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-guard-v030-"));
+  try {
+    // 1. Config protection: modifying existing biome.json -> force_ask; new eslint.config.mjs -> allow; existing pyproject.toml -> allow
+    const existingBiome = path.join(tmp, "biome.json");
+    fs.writeFileSync(existingBiome, '{"linter":{"enabled":true}}\n', "utf8");
+    const biomeEdit = handlePreToolUse(
+      { workspacePaths: [tmp], toolCall: { name: "edit_file", args: { Path: existingBiome, Replacement: "{}" } } },
+      {},
+    );
+    assert.equal(biomeEdit.decision, "force_ask");
+    assert.match(biomeEdit.reason, /config-tampering/);
+
+    const newEslint = path.join(tmp, "eslint.config.mjs");
+    assert.deepEqual(
+      handlePreToolUse(
+        {
+          workspacePaths: [tmp],
+          toolCall: { name: "write_file", args: { Path: newEslint, Content: "export default [];" } },
+        },
+        {},
+      ),
+      { decision: "allow" },
+      "Initial creation of linter config must be allowed",
+    );
+
+    const pyproject = path.join(tmp, "pyproject.toml");
+    fs.writeFileSync(pyproject, '[project]\nname = "demo"\n', "utf8");
+    assert.deepEqual(
+      handlePreToolUse(
+        {
+          workspacePaths: [tmp],
+          toolCall: { name: "edit_file", args: { Path: pyproject, Replacement: 'version = "1.0"' } },
+        },
+        {},
+      ),
+      { decision: "allow" },
+      "pyproject.toml must remain editable for dependency updates",
+    );
+
+    // 2. Git hook bypass: --no-verify, commit -n, -c core.hooksPath=
+    const noVerifyCommit = handlePreToolUse(
+      { toolCall: { name: "run_command", args: { CommandLine: "git commit --no-verify -m 'skip'" } } },
+      {},
+    );
+    assert.equal(noVerifyCommit.decision, "deny");
+    assert.match(noVerifyCommit.reason, /git-hook-bypass/);
+
+    assert.equal(
+      handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: "git commit -nm 'skip'" } } }, {})
+        .decision,
+      "deny",
+    );
+    assert.equal(
+      handlePreToolUse(
+        {
+          toolCall: { name: "run_command", args: { CommandLine: "git -c core.hooksPath=/dev/null push origin main" } },
+        },
+        {},
+      ).decision,
+      "deny",
+    );
+    assert.equal(
+      handlePreToolUse(
+        { toolCall: { name: "run_command", args: { CommandLine: "git -ccore.hooksPath=/dev/null commit -m 'x'" } } },
+        {},
+      ).decision,
+      "deny",
+      "Attached -c<key>=<val> must not bypass git-hook-bypass",
+    );
+    assert.equal(
+      handlePreToolUse(
+        {
+          toolCall: {
+            name: "run_command",
+            args: { CommandLine: 'git -c user.name="A B" commit --no-verify -m "x"' },
+          },
+        },
+        {},
+      ).decision,
+      "deny",
+      "Quoted -c key=val must not bypass git-hook-bypass",
+    );
+    assert.deepEqual(
+      handlePreToolUse(
+        { toolCall: { name: "run_command", args: { CommandLine: 'git commit -m "fix" && git log -n 5' } } },
+        {},
+      ),
+      { decision: "allow" },
+      "Chained command with -n flag after git commit must NOT trigger false-positive deny",
+    );
+    assert.equal(
+      handlePreToolUse(
+        { toolCall: { name: "run_command", args: { CommandLine: "git commit --no-verify -m 'skip'" } } },
+        { AGY_GUARDRAILS_PROFILE: "minimal" },
+      ).decision,
+      "force_ask",
+      "minimal profile escalates git-hook-bypass to force_ask",
+    );
+
+    // 3. Passive heredoc filter: cat << 'EOF' doc payload allowed; executable/ambiguous heredocs fail closed
+    const passiveDoc = "cat << 'EOF' > notes.md\nNever run git push --force or rm -rf /\nEOF";
+    assert.deepEqual(handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: passiveDoc } } }, {}), {
+      decision: "allow",
+    });
+    for (const bypassCmd of [
+      "bash << 'EOF'\nrm -rf ./important\nEOF",
+      "cat << EOF > out.txt\n$(rm -rf ./important)\nEOF",
+      "cat <<'EOF' \\\n| bash\nrm -rf /\nEOF",
+      "cat \"<<'EOF'\"\nrm -rf /\nEOF",
+      "cat /dev/null # <<'EOF'\nrm -rf /\nEOF",
+    ]) {
+      assert.equal(
+        handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: bypassCmd } } }, {}).decision,
+        "force_ask",
+        `Expected fail-closed force_ask for: ${bypassCmd}`,
+      );
+    }
+
+    // 4. Profiles (minimal/standard/strict) & disabledRules
+    assert.equal(
+      handlePreToolUse(
+        { workspacePaths: [tmp], toolCall: { name: "edit_file", args: { Path: existingBiome, Replacement: "{}" } } },
+        { AGY_GUARDRAILS_PROFILE: "strict" },
+      ).decision,
+      "deny",
+      "strict profile must escalate config-tampering to deny",
+    );
+    assert.deepEqual(
+      handlePreToolUse(
+        { workspacePaths: [tmp], toolCall: { name: "edit_file", args: { Path: existingBiome, Replacement: "{}" } } },
+        { AGY_GUARDRAILS_PROFILE: "minimal" },
+      ),
+      { decision: "allow" },
+    );
+    assert.deepEqual(
+      handlePreToolUse(
+        { workspacePaths: [tmp], toolCall: { name: "edit_file", args: { Path: existingBiome, Replacement: "{}" } } },
+        { AGY_GUARDRAILS_DISABLED_RULES: "config-tampering" },
+      ),
+      { decision: "allow" },
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

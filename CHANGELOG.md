@@ -2,6 +2,26 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.3.0] - 2026-12-07
+
+### Added
+- **Linter/formatter config protection (`config-tampering`):** Escalates edits to existing `.eslintrc*`, `eslint.config.*`, `.prettierrc*`, `prettier.config.*`, `biome.json`/`biome.jsonc`, `.ruff.toml`/`ruff.toml`, `.stylelintrc*`, and `.shellcheckrc` to `force_ask` while allowing first-time config creation and keeping `pyproject.toml` editable.
+- **Git hook bypass blocker (`git-hook-bypass`):** Blocks `git commit --no-verify`, `git commit -n`, `git push --no-verify`, and `git -c core.hooksPath=...` (`deny` in `standard`/`strict`, `force_ask` in `minimal`).
+- **Passive heredoc filtering (`stripPassiveHeredocs`):** Eliminates false positives on documentation/test heredocs (`cat << 'EOF'`, `tee << 'EOF'`) containing example destructive commands while failing closed on executable heredocs (`bash <<`) or unquoted command substitutions.
+- **Profiles & per-rule disables:** Added `AGY_GUARDRAILS_PROFILE=minimal|standard|strict` and `AGY_GUARDRAILS_DISABLED_RULES` (plus `.agents/guardrails.json` `profile` & `disabledRules`).
+
+### Security & Hardening
+- Removed workspace-relative `.agents/plugins/agy-guardrails` and `.` fallbacks from `hooks.json` inline ESM loader.
+- Added bounded `readBoundedStdin()` (`2 MiB`) and `unref()`'d Windows/POSIX `installHookWatchdog()` in `guard-lib.mjs` / `guard-hook.mjs`, preserving explicit `{"decision":"allow"}` fail-open semantics under `agy >= 1.5.25`.
+
+## [0.2.0] - 2026-12-03
+
+### Added
+- Added `large-file-full-overwrite` anti-clobber guard (`>= 500` lines -> `force_ask`), declarative `denyCommands` / `denyPaths` (including workspace-relative anchored paths), and `git log` -> `-n 40` rewrite.
+
+### Fixed
+- Fixed quoted `git -C "/my repo" push --force` bypass in `stripQuotedSegments()`.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

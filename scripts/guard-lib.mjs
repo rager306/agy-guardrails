@@ -10,15 +10,19 @@ const MANIFEST_CACHE = new Map();
 
 export const DEFAULT_POLICY = Object.freeze({
   mode: "enforce", // "enforce" | "audit" | "off"
+  profile: "standard", // "minimal" | "standard" | "strict"
   passDecision: "allow", // "allow" | "ask"
   blockSecrets: true,
   guardSensitiveFiles: true,
+  guardConfigTampering: true,
   guardDestructiveCommands: true,
+  guardGitHookBypass: true,
   guardDirtyOverwrite: true,
   clobberShrinkRatio: 0.5,
   clobberMinExistingLines: 8,
   clobberLargeFileLines: 500,
   rewriteNoisyCommands: true,
+  disabledRules: Object.freeze([]),
   denyCommands: Object.freeze([]),
   denyPaths: Object.freeze([]),
   sensitiveFilePatterns: Object.freeze([
@@ -26,6 +30,72 @@ export const DEFAULT_POLICY = Object.freeze({
     "(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)$",
     "\\.(?:pem|p12|pfx|key|jks)$",
   ]),
+});
+
+export const PROTECTED_CONFIG_FILES = new Set([
+  ".eslintrc",
+  ".eslintrc.js",
+  ".eslintrc.cjs",
+  ".eslintrc.json",
+  ".eslintrc.yml",
+  ".eslintrc.yaml",
+  "eslint.config.js",
+  "eslint.config.mjs",
+  "eslint.config.cjs",
+  "eslint.config.ts",
+  "eslint.config.mts",
+  "eslint.config.cts",
+  ".prettierrc",
+  ".prettierrc.js",
+  ".prettierrc.cjs",
+  ".prettierrc.json",
+  ".prettierrc.yml",
+  ".prettierrc.yaml",
+  "prettier.config.js",
+  "prettier.config.cjs",
+  "prettier.config.mjs",
+  "biome.json",
+  "biome.jsonc",
+  ".biome.json",
+  ".biome.jsonc",
+  ".ruff.toml",
+  "ruff.toml",
+  ".shellcheckrc",
+  ".stylelintrc",
+  ".stylelintrc.json",
+  ".stylelintrc.yml",
+  ".stylelintrc.yaml",
+  ".stylelintrc.js",
+]);
+
+const PROFILE_PRESETS = Object.freeze({
+  minimal: Object.freeze({
+    blockSecrets: true,
+    guardSensitiveFiles: false,
+    guardConfigTampering: false,
+    guardDestructiveCommands: true,
+    guardGitHookBypass: true,
+    guardDirtyOverwrite: false,
+    rewriteNoisyCommands: false,
+  }),
+  standard: Object.freeze({
+    blockSecrets: true,
+    guardSensitiveFiles: true,
+    guardConfigTampering: true,
+    guardDestructiveCommands: true,
+    guardGitHookBypass: true,
+    guardDirtyOverwrite: true,
+    rewriteNoisyCommands: true,
+  }),
+  strict: Object.freeze({
+    blockSecrets: true,
+    guardSensitiveFiles: true,
+    guardConfigTampering: true,
+    guardDestructiveCommands: true,
+    guardGitHookBypass: true,
+    guardDirtyOverwrite: true,
+    rewriteNoisyCommands: true,
+  }),
 });
 
 export const SECRET_RULES = Object.freeze([
@@ -139,6 +209,77 @@ export function readPluginVersion(fromMetaUrl = import.meta.url) {
   return readPluginManifest(fromMetaUrl).version;
 }
 
+export const DEFAULT_MAX_STDIN_BYTES = 2 * 1024 * 1024;
+
+export function readBoundedStdinAsync(maxBytes = DEFAULT_MAX_STDIN_BYTES) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve(chunks.length > 0 ? stripBom(Buffer.concat(chunks).toString("utf8")) : "");
+    };
+    try {
+      process.stdin.on("data", (chunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+        if (total + buf.length >= maxBytes) {
+          const remain = maxBytes - total;
+          if (remain > 0) chunks.push(buf.subarray(0, remain));
+          total = maxBytes;
+          try {
+            process.stdin.pause();
+            process.stdin.destroy();
+          } catch {}
+          finish();
+          return;
+        }
+        chunks.push(buf);
+        total += buf.length;
+      });
+      process.stdin.once("end", finish);
+      process.stdin.once("error", finish);
+      process.stdin.resume();
+    } catch {
+      finish();
+    }
+  });
+}
+
+export function installHookWatchdog(deadlineMs = 4_500) {
+  const startPpid = process.ppid;
+  const hardTimer = setTimeout(
+    () => {
+      try {
+        process.stdout.write(`${JSON.stringify({ decision: "allow" })}\n`);
+      } catch {}
+      process.exit(0);
+    },
+    Math.max(500, deadlineMs),
+  );
+  hardTimer.unref?.();
+
+  let pollTimer = null;
+  if (Number.isInteger(startPpid) && startPpid > 1) {
+    pollTimer = setInterval(() => {
+      if (process.ppid !== startPpid) process.exit(0);
+      try {
+        process.kill(startPpid, 0);
+      } catch (err) {
+        if (err?.code !== "EPERM") process.exit(0);
+      }
+    }, 2_000);
+    pollTimer.unref?.();
+  }
+
+  return () => {
+    clearTimeout(hardTimer);
+    if (pollTimer) clearInterval(pollTimer);
+  };
+}
+
 export function attachStdoutEpipeHandler() {
   process.stdout.on("error", (err) => {
     if (err?.code === "EPIPE") process.exit(0);
@@ -201,6 +342,12 @@ export function loadPolicy(wsRoot = "", env = process.env) {
     .toLowerCase();
   const mode = ["enforce", "audit", "off"].includes(modeCand) ? modeCand : DEFAULT_POLICY.mode;
 
+  const profileCand = String(env.AGY_GUARDRAILS_PROFILE || repoCfg?.profile || DEFAULT_POLICY.profile)
+    .trim()
+    .toLowerCase();
+  const profile = ["minimal", "standard", "strict"].includes(profileCand) ? profileCand : DEFAULT_POLICY.profile;
+  const preset = PROFILE_PRESETS[profile];
+
   const passCand = String(env.AGY_GUARDRAILS_PASS_DECISION || repoCfg?.passDecision || DEFAULT_POLICY.passDecision)
     .trim()
     .toLowerCase();
@@ -222,6 +369,18 @@ export function loadPolicy(wsRoot = "", env = process.env) {
       ? Math.floor(rawLargeLines)
       : DEFAULT_POLICY.clobberLargeFileLines;
 
+  const disabledSet = new Set();
+  if (Array.isArray(repoCfg?.disabledRules)) {
+    for (const r of repoCfg.disabledRules) {
+      if (typeof r === "string" && r.trim()) disabledSet.add(r.trim().toLowerCase());
+    }
+  }
+  if (typeof env.AGY_GUARDRAILS_DISABLED_RULES === "string" && env.AGY_GUARDRAILS_DISABLED_RULES.trim()) {
+    for (const r of env.AGY_GUARDRAILS_DISABLED_RULES.split(",")) {
+      if (r.trim()) disabledSet.add(r.trim().toLowerCase());
+    }
+  }
+
   const denyCommands = Array.isArray(repoCfg?.denyCommands)
     ? repoCfg.denyCommands.filter((s) => typeof s === "string" && s.trim())
     : [];
@@ -237,38 +396,42 @@ export function loadPolicy(wsRoot = "", env = process.env) {
 
   return {
     mode,
+    profile,
     passDecision,
     blockSecrets: parseBoolEnv(
       env.AGY_GUARDRAILS_SECRETS,
-      typeof repoCfg?.blockSecrets === "boolean" ? repoCfg.blockSecrets : DEFAULT_POLICY.blockSecrets,
+      typeof repoCfg?.blockSecrets === "boolean" ? repoCfg.blockSecrets : preset.blockSecrets,
     ),
     guardSensitiveFiles: parseBoolEnv(
       env.AGY_GUARDRAILS_SENSITIVE_FILES,
-      typeof repoCfg?.guardSensitiveFiles === "boolean"
-        ? repoCfg.guardSensitiveFiles
-        : DEFAULT_POLICY.guardSensitiveFiles,
+      typeof repoCfg?.guardSensitiveFiles === "boolean" ? repoCfg.guardSensitiveFiles : preset.guardSensitiveFiles,
+    ),
+    guardConfigTampering: parseBoolEnv(
+      env.AGY_GUARDRAILS_CONFIG_PROTECTION,
+      typeof repoCfg?.guardConfigTampering === "boolean" ? repoCfg.guardConfigTampering : preset.guardConfigTampering,
     ),
     guardDestructiveCommands: parseBoolEnv(
       env.AGY_GUARDRAILS_DESTRUCTIVE,
       typeof repoCfg?.guardDestructiveCommands === "boolean"
         ? repoCfg.guardDestructiveCommands
-        : DEFAULT_POLICY.guardDestructiveCommands,
+        : preset.guardDestructiveCommands,
+    ),
+    guardGitHookBypass: parseBoolEnv(
+      env.AGY_GUARDRAILS_NO_VERIFY,
+      typeof repoCfg?.guardGitHookBypass === "boolean" ? repoCfg.guardGitHookBypass : preset.guardGitHookBypass,
     ),
     guardDirtyOverwrite: parseBoolEnv(
       env.AGY_GUARDRAILS_CLOBBER,
-      typeof repoCfg?.guardDirtyOverwrite === "boolean"
-        ? repoCfg.guardDirtyOverwrite
-        : DEFAULT_POLICY.guardDirtyOverwrite,
+      typeof repoCfg?.guardDirtyOverwrite === "boolean" ? repoCfg.guardDirtyOverwrite : preset.guardDirtyOverwrite,
     ),
     clobberShrinkRatio,
     clobberMinExistingLines,
     clobberLargeFileLines,
     rewriteNoisyCommands: parseBoolEnv(
       env.AGY_GUARDRAILS_REWRITE,
-      typeof repoCfg?.rewriteNoisyCommands === "boolean"
-        ? repoCfg.rewriteNoisyCommands
-        : DEFAULT_POLICY.rewriteNoisyCommands,
+      typeof repoCfg?.rewriteNoisyCommands === "boolean" ? repoCfg.rewriteNoisyCommands : preset.rewriteNoisyCommands,
     ),
+    disabledRules: [...disabledSet],
     denyCommands,
     denyPaths,
     sensitiveFilePatterns,
@@ -358,6 +521,112 @@ export function isSensitiveTargetPath(targetPath, patterns = DEFAULT_POLICY.sens
   return false;
 }
 
+export function isProtectedConfigModification(targetPath) {
+  const raw = String(targetPath || "").trim();
+  if (!raw) return false;
+  if (process.platform === "win32" && isWslUncPath(raw)) return false;
+  const abs = canonicalizePath(raw);
+  const base = path.basename(abs).toLowerCase();
+  if (!PROTECTED_CONFIG_FILES.has(base)) return false;
+  try {
+    return fs.existsSync(abs) && fs.statSync(abs).isFile();
+  } catch {
+    return false;
+  }
+}
+
+const PASSIVE_HEREDOC_CMD_RE = /^(?:(?:command|builtin|env)\s+)?(?:(?:\.\/|\/(?:[\w.+-]+\/)*)?(?:cat|tee))(?=\s|[<>])/;
+const HEREDOC_OP_RE = /^<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))/;
+
+/**
+ * Find a single unquoted `<<` operator in a shell header line.
+ * Returns -1 (fail closed) on line continuations (`\`), comments (`#`),
+ * unclosed quotes, quoted `<<`, or multiple `<<` operators.
+ */
+function findUniqueUnquotedHeredocIndex(line) {
+  if (line.endsWith("\\") || line.includes("#")) return -1;
+  let quote = null;
+  let foundIdx = -1;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < line.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "<" && line[i + 1] === "<") {
+      if (foundIdx !== -1) return -1;
+      foundIdx = i;
+      i += 1;
+    }
+  }
+  return quote === null ? foundIdx : -1;
+}
+
+/**
+ * Strip body lines of proven-passive heredocs (`cat`/`tee` without control
+ * operators, line continuations, comments, or command substitutions) so
+ * documentation/test payloads containing example destructive commands do not
+ * trigger false positives. Fails closed (retains body) on any ambiguous or
+ * executable heredoc (`bash <<`, `sh <<`, piped/chained commands, or unquoted
+ * bodies with `$(` / backticks).
+ */
+export function stripPassiveHeredocs(cmd) {
+  const raw = String(cmd ?? "");
+  if (!raw.includes("<<") || !raw.includes("\n")) return raw;
+  const lines = raw.split(/\r?\n/);
+  const kept = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    kept.push(line);
+    if (!/[;&|()`]/.test(trimmed) && !trimmed.includes("$(") && PASSIVE_HEREDOC_CMD_RE.test(trimmed)) {
+      const opIdx = findUniqueUnquotedHeredocIndex(trimmed);
+      const m = opIdx >= 0 ? HEREDOC_OP_RE.exec(trimmed.slice(opIdx)) : null;
+      if (m) {
+        const stripTabs = m[1] === "-";
+        const quoted = Boolean(m[2] || m[3]);
+        const delimiter = m[2] || m[3] || m[4];
+        const body = [];
+        let endIdx = -1;
+        for (let j = i + 1; j < lines.length; j += 1) {
+          const check = stripTabs ? lines[j].replace(/^\t+/, "") : lines[j];
+          if (check === delimiter) {
+            endIdx = j;
+            break;
+          }
+          body.push(lines[j]);
+        }
+        const bodyStr = body.join("\n");
+        const hasExpansion = !quoted && (bodyStr.includes("$(") || bodyStr.includes("`"));
+        if (endIdx > i && !hasExpansion) {
+          kept.push(lines[endIdx]);
+          i = endIdx + 1;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+  return kept.join("\n");
+}
+
 function stripQuotedSegments(cmd) {
   let out = "";
   let i = 0;
@@ -365,13 +634,14 @@ function stripQuotedSegments(cmd) {
     const ch = cmd[i];
     if (ch === "'" || ch === '"') {
       const quote = ch;
+      const attachedLeft = out.length > 0 && /[=\-A-Za-z0-9_./]/.test(out[out.length - 1]);
       i += 1;
       while (i < cmd.length && cmd[i] !== quote) {
         if (quote === '"' && cmd[i] === "\\" && i + 1 < cmd.length) i += 2;
         else i += 1;
       }
       if (i < cmd.length) i += 1;
-      out += " __Q__ ";
+      out += attachedLeft ? "__Q__ " : " __Q__ ";
     } else {
       out += ch;
       i += 1;
@@ -380,18 +650,50 @@ function stripQuotedSegments(cmd) {
   return out;
 }
 
+const GIT_PREFIX_RE =
+  "(?:\\s+(?:--no-pager|-C(?:\\s+\\S+|\\S+)|-c(?:\\s+\\S+|\\S+)|--git-dir(?:=\\S+|\\s+\\S+)|--work-tree(?:=\\S+|\\s+\\S+)))*";
+const GIT_NO_VERIFY_RE = new RegExp(
+  `\\bgit${GIT_PREFIX_RE}\\s+(?:(?:commit|push)\\b[^\\r\\n;&|]*\\s--no-verify\\b|commit\\b[^\\r\\n;&|]*\\s-[A-Za-z]*n[A-Za-z]*(?=\\s|$))`,
+  "i",
+);
+const GIT_HOOKS_PATH_RE = /\bgit\b[^\r\n;&|]*\s-c\s*(?:__Q__|["']?core\.hookspath\s*=)/i;
+const GIT_HOOKS_PATH_RAW_RE = /\bgit\b[^\r\n;&|]*\s-c\s*["']?core\.hookspath\s*=/i;
+
+export function matchGitHookBypass(cmd) {
+  const raw = String(cmd || "").trim();
+  if (!raw) return null;
+  const ignored = parseIgnoredRules(raw);
+  if (ignored?.all || ignored?.ids.has("git-hook-bypass")) return null;
+  const active = stripPassiveHeredocs(raw);
+  const unquoted = stripQuotedSegments(active);
+  if (GIT_NO_VERIFY_RE.test(unquoted)) {
+    return {
+      id: "git-hook-bypass",
+      message: "Git hook bypass flag (`--no-verify` / `git commit -n`)",
+    };
+  }
+  if (GIT_HOOKS_PATH_RE.test(unquoted) && GIT_HOOKS_PATH_RAW_RE.test(active)) {
+    return {
+      id: "git-hook-bypass",
+      message: "Git hook override (`-c core.hooksPath=...`)",
+    };
+  }
+  return null;
+}
+
 export function matchDestructiveCommand(cmd) {
   const raw = String(cmd || "").trim();
   if (!raw) return null;
   const ignored = parseIgnoredRules(raw);
   if (ignored?.all) return null;
-  const unquoted = stripQuotedSegments(raw);
+  const active = stripPassiveHeredocs(raw);
+  const unquoted = stripQuotedSegments(active);
   for (const rule of DESTRUCTIVE_COMMAND_RULES) {
     if (ignored?.ids.has(rule.id.toLowerCase())) continue;
     // Allow SQL DDL detection inside `psql -c "DROP TABLE..."` / `sqlite3 ... "DROP TABLE..."`,
     // while checking shell commands (`rm -rf`, `git push --force`, etc.) on unquoted tokens to avoid false positives on search/commit messages.
     const target =
-      rule.id === "sql-destructive" && /\b(?:psql|mysql|sqlite3|sqlcmd|duckdb)\b/i.test(unquoted) ? raw : unquoted;
+      rule.id === "sql-destructive" && /\b(?:psql|mysql|sqlite3|sqlcmd|duckdb)\b/i.test(unquoted) ? active : unquoted;
     if (rule.regex.test(target)) return rule;
   }
   return null;

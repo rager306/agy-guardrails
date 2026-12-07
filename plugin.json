@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-guardrails",
   "displayName": "AGY Guardrails",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "logo": "assets/logo.svg",
   "description": "Zero-dependency PreToolUse safety net for Antigravity: blocks secret/PEM leaks and declarative denyCommands/denyPaths, escalates destructive commands and dirty/shrink/large-file overwrites, conservatively bounds noisy CLI output via overwrite, and provides an offline /guardrails workspace scanner.",
   "suggestedPrompts": [

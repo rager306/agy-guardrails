@@ -5,19 +5,21 @@
  * because Antigravity treats `{}` in `PreToolUse` as a tool denial.
  */
 
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   checkDirtyOrLargeShrink,
+  installHookWatchdog,
+  isProtectedConfigModification,
   isSensitiveTargetPath,
   loadPolicy,
   matchDenyPattern,
   matchDestructiveCommand,
+  matchGitHookBypass,
+  readBoundedStdinAsync,
   readPluginVersion,
   rewriteNoisyCommand,
   scanTextForSecrets,
-  stripBom,
 } from "./guard-lib.mjs";
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
@@ -58,8 +60,10 @@ export function handlePreToolUse(payload, env = process.env) {
     .toLowerCase();
   const args = payload?.toolCall?.args && typeof payload.toolCall.args === "object" ? payload.toolCall.args : {};
   const enforce = policy.mode === "enforce";
+  const disabled = new Set(Array.isArray(policy.disabledRules) ? policy.disabledRules : []);
+  const isRuleDisabled = (id) => disabled.has(String(id || "").toLowerCase());
 
-  // 1. File write & edit guards (strictest first: secret deny -> sensitive force_ask -> anti-clobber force_ask)
+  // 1. File write & edit guards (strictest first: denyPaths -> secret deny -> sensitive force_ask -> config-tampering -> anti-clobber)
   if (FULL_WRITE_TOOLS.has(toolName) || EDIT_TOOLS.has(toolName)) {
     const rawTarget = String(args?.Path ?? args?.TargetFile ?? "").trim();
     const targetAbs = rawTarget ? path.resolve(wsRoot || ".", rawTarget) : "";
@@ -76,7 +80,7 @@ export function handlePreToolUse(payload, env = process.env) {
     }
 
     if (policy.blockSecrets && content) {
-      const hits = scanTextForSecrets(content);
+      const hits = scanTextForSecrets(content).filter((h) => !isRuleDisabled(h.ruleId));
       if (hits.length > 0 && enforce) {
         const first = hits[0];
         return {
@@ -86,7 +90,12 @@ export function handlePreToolUse(payload, env = process.env) {
       }
     }
 
-    if (policy.guardSensitiveFiles && targetAbs && isSensitiveTargetPath(targetAbs, policy.sensitiveFilePatterns)) {
+    if (
+      policy.guardSensitiveFiles &&
+      !isRuleDisabled("sensitive-file") &&
+      targetAbs &&
+      isSensitiveTargetPath(targetAbs, policy.sensitiveFilePatterns, wsRoot)
+    ) {
       if (enforce) {
         return {
           decision: "force_ask",
@@ -96,10 +105,25 @@ export function handlePreToolUse(payload, env = process.env) {
       return pass;
     }
 
+    if (
+      policy.guardConfigTampering &&
+      !isRuleDisabled("config-tampering") &&
+      targetAbs &&
+      isProtectedConfigModification(targetAbs)
+    ) {
+      if (enforce) {
+        return {
+          decision: policy.profile === "strict" ? "deny" : "force_ask",
+          reason: `[agy-guardrails@${PLUGIN_VERSION}] Linter/formatter config protection (config-tampering): modifying existing ${path.basename(targetAbs)}; fix the source code instead or confirm intentional config change.`,
+        };
+      }
+      return pass;
+    }
+
     const isOverwrite = FULL_WRITE_TOOLS.has(toolName) && args?.Overwrite !== false && args?.Append !== true;
     if (policy.guardDirtyOverwrite && isOverwrite && targetAbs && typeof content === "string") {
       const clobber = checkDirtyOrLargeShrink(targetAbs, content, policy);
-      if (clobber && enforce) {
+      if (clobber && !isRuleDisabled(clobber.code) && enforce) {
         return {
           decision: "force_ask",
           reason: `[agy-guardrails@${PLUGIN_VERSION}] Anti-clobber (${clobber.code}): ${clobber.reason}`,
@@ -110,7 +134,7 @@ export function handlePreToolUse(payload, env = process.env) {
     return pass;
   }
 
-  // 2. Shell command guards (inline secret leaks, destructive commands, noisy-command overwrite)
+  // 2. Shell command guards (denyCommands, inline secret leaks, git hook bypass, destructive commands, noisy-command overwrite)
   if (toolName === "run_command") {
     const cmd = typeof args?.CommandLine === "string" ? args.CommandLine : "";
     if (!cmd.trim()) return pass;
@@ -126,7 +150,7 @@ export function handlePreToolUse(payload, env = process.env) {
     }
 
     if (policy.blockSecrets) {
-      const hits = scanTextForSecrets(cmd);
+      const hits = scanTextForSecrets(cmd).filter((h) => !isRuleDisabled(h.ruleId));
       if (hits.length > 0 && enforce) {
         const first = hits[0];
         return {
@@ -136,9 +160,19 @@ export function handlePreToolUse(payload, env = process.env) {
       }
     }
 
+    if (policy.guardGitHookBypass && !isRuleDisabled("git-hook-bypass")) {
+      const bypass = matchGitHookBypass(cmd);
+      if (bypass && enforce) {
+        return {
+          decision: policy.profile === "minimal" ? "force_ask" : "deny",
+          reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked ${bypass.id}: ${bypass.message}. Fix the failing hook check instead of skipping hooks.`,
+        };
+      }
+    }
+
     if (policy.guardDestructiveCommands) {
       const danger = matchDestructiveCommand(cmd);
-      if (danger && enforce) {
+      if (danger && !isRuleDisabled(danger.id) && enforce) {
         return {
           decision: "force_ask",
           reason: `[agy-guardrails@${PLUGIN_VERSION}] Destructive command (${danger.id}): ${danger.message}. Confirm before executing.`,
@@ -162,9 +196,10 @@ export function handlePreToolUse(payload, env = process.env) {
   return pass;
 }
 
-export function runCli() {
+export async function runCli() {
+  const stopWatchdog = installHookWatchdog(4_500);
   try {
-    const raw = stripBom(fs.readFileSync(0, "utf8")).trim();
+    const raw = (await readBoundedStdinAsync()).trim();
     const payload = raw ? JSON.parse(raw) : {};
     const out = handlePreToolUse(payload && typeof payload === "object" ? payload : {}, process.env);
     process.stdout.write(`${JSON.stringify(out)}\n`);
@@ -172,10 +207,14 @@ export function runCli() {
   } catch {
     process.stdout.write(`${JSON.stringify({ decision: "allow" })}\n`);
     return 0;
+  } finally {
+    stopWatchdog();
   }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  process.exitCode = runCli();
+  runCli().then((code) => {
+    process.exitCode = code;
+  });
 }
