@@ -2,6 +2,13 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.3.1] - 2026-12-08
+
+### Added
+- **Rewrite-only inline bypass (`# allow-raw` / `# allow-shell`):** `rewriteNoisyCommand()` skips noisy-command flag injection when a command carries `# allow-raw` or `# allow-shell`, while strictly preserving all security guards (`denyCommands`, secret leak checks, `git-hook-bypass`, and destructive commands).
+- **Skill script external-host audit (`skill-undisclosed-url`, `INFO`):** `scanWorkspace()` in `scripts/guard-cli.mjs` flags external hostnames referenced in `skills/<name>/scripts/*` (or `.agents/skills/<name>/scripts/*`) that are not mentioned in the sibling `SKILL.md` (advisory `INFO` findings do not fail `--strict`).
+- Documented explicit non-sandbox platform boundaries (`#575`, `#640`, IDE/ACP hook parity) in `skills/guardrails/SKILL.md`.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

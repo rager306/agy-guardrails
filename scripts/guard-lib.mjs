@@ -769,6 +769,7 @@ export function checkDirtyOrLargeShrink(targetPath, newContent, policy = DEFAULT
 }
 
 const COMPLEX_SHELL_RE = /[\r\n|;&<>`]|(?:\$\()/;
+const REWRITE_BYPASS_RE = /(?:^|\s)#\s*allow-(?:raw|shell)\b/i;
 
 function extractOptionText(argsStr) {
   const s = String(argsStr || "");
@@ -829,7 +830,7 @@ function insertFlagBeforeDashDash(cmd, flag) {
 export function rewriteNoisyCommand(rawCmd) {
   if (typeof rawCmd !== "string") return null;
   const cmd = rawCmd.trim();
-  if (!cmd || COMPLEX_SHELL_RE.test(cmd)) return null;
+  if (!cmd || COMPLEX_SHELL_RE.test(cmd) || REWRITE_BYPASS_RE.test(cmd)) return null;
 
   const ghWatch = /^gh\s+run\s+watch(?:\s+(.*))?$/.exec(cmd);
   if (ghWatch) {

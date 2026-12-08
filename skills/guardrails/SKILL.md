@@ -22,7 +22,7 @@ node <plugin-root>/scripts/guard-cli.mjs scan --workspace .
 
 Optional flags:
 - `--json`: emit machine-readable JSON findings.
-- `--strict`: exit `1` when any finding is reported.
+- `--strict`: exit `1` when any blocking finding (`HIGH`, `MEDIUM`, or `WARN`) is reported (`INFO` advisories such as `skill-undisclosed-url` are printed without failing strict mode).
 - `--extra-rules <path.json>`: load additional declarative regex rules (`[{ "id", "pattern", "flags", "severity", "message" }]`).
 
 ### 2. Inspect Active Policy & Hook Overlap
@@ -35,7 +35,14 @@ node <plugin-root>/scripts/guard-cli.mjs status --workspace . --json
 2. **Sensitive File Escalation (`decision: "force_ask"`):** prompts before writing `.env` (excluding `.env.example`/`.sample`/`.template`), `id_rsa`/`id_ed25519`, or `.pem`/`.key` files.
 3. **Destructive Command Escalation (`decision: "force_ask"`):** prompts before `rm -rf`, `git push --force`, `git reset --hard`, `git clean -f`, `DROP TABLE`, `TRUNCATE TABLE`, or `Remove-Item -Recurse -Force`.
 4. **Dirty-File & Large-Shrink Anti-Clobber (`decision: "force_ask"`):** prompts when full overwrite targets a git-dirty file or shrinks an existing file by `> 50%`.
-5. **Conservative Noisy-Command Output Bounding (`decision: "allow"` + `overwrite`):** adds `--compact`, `-L error`, `--max-count 80`, `-m 80`, or `-q` on simple non-chained commands.
+5. **Conservative Noisy-Command Output Bounding (`decision: "allow"` + `overwrite`):** adds `--compact`, `-L error`, `--max-count 80`, `-m 80`, `-n 40`, or `-q` on simple non-chained commands. Append `# allow-raw` (or `# allow-shell`) to bypass noisy-command rewriting for a single command; this marker is strictly rewrite-only and never bypasses secret, destructive, `git-hook-bypass`, or `denyCommands` checks.
+6. **Offline Skill Script URL Audit (`skill-undisclosed-url`, `INFO`):** `guard-cli.mjs scan` flags external hostnames in `skills/<name>/scripts/*` that are not disclosed in the sibling `SKILL.md` (opt out per line via `// guardrails-ignore(skill-undisclosed-url)`).
+
+## Platform Boundaries (Not an OS Sandbox)
+- `agy-guardrails` is a best-effort `PreToolUse` safety net, not an OS or container sandbox; enforce hard security boundaries with OS permissions, containers, and git/CI controls.
+- Under Antigravity `request-review` mode, `PreToolUse` `overwrite` mutations may be ignored by the host (`#575`).
+- `invoke_subagent` calls can bypass `PreToolUse` `deny` enforcement in affected Antigravity releases (`#640`).
+- Antigravity IDE/ACP surfaces do not guarantee full `PreToolUse` hook parity with CLI; run offline `/guardrails scan` before commits when working from IDE/App surfaces.
 
 ## Configuration (`.agents/guardrails.json` or Env)
 - `AGY_GUARDRAILS_MODE`: `enforce` (default) | `audit` | `off`

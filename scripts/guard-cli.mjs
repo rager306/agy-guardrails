@@ -14,6 +14,7 @@ import {
   isLikelyBinaryFile,
   isSensitiveTargetPath,
   loadPolicy,
+  parseIgnoredRules,
   readJsonFileSafe,
   readPluginVersion,
   resolveGeminiConfigDir,
@@ -23,6 +24,26 @@ import {
 
 const PLUGIN_VERSION = readPluginVersion(import.meta.url);
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
+const SKILL_SCRIPT_RE = /^((?:\.agents\/)?skills\/[^/]+)\/scripts\/.+/i;
+const EXTERNAL_URL_RE = /\bhttps?:\/\/(?:\[[0-9a-fA-F:]+\]|[^\s"'`<>)\]}]+)[^\s"'`<>)\]}]*(?![\w-])/gi;
+const IGNORED_URL_HOSTS = new Set([
+  "localhost",
+  "127.0.0.1",
+  "0.0.0.0",
+  "::1",
+  "example.com",
+  "example.org",
+  "example.net",
+  "antigravity.google",
+]);
+
+function escapeRegex(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function docMentionsHost(docLower, host) {
+  return new RegExp(`(?:^|[^a-z0-9.-])${escapeRegex(host)}(?=$|[^a-z0-9.-])`).test(docLower);
+}
 
 function listWorkspaceFiles(wsRoot) {
   const gitRes = spawnSync(
@@ -96,7 +117,23 @@ export function scanWorkspace(wsRoot, opts = {}) {
   const extraRules = Array.isArray(opts.extraRules) ? opts.extraRules : [];
   const files = listWorkspaceFiles(absRoot);
   const findings = [];
+  const skillDocCache = new Map();
   let scannedFiles = 0;
+
+  const getSkillDocLower = (skillRelDir) => {
+    if (skillDocCache.has(skillRelDir)) return skillDocCache.get(skillRelDir);
+    const mdPath = path.join(absRoot, skillRelDir, "SKILL.md");
+    let text = null;
+    try {
+      if (fs.existsSync(mdPath) && fs.statSync(mdPath).isFile()) {
+        text = stripBom(fs.readFileSync(mdPath, "utf8")).toLowerCase();
+      }
+    } catch {
+      text = null;
+    }
+    skillDocCache.set(skillRelDir, text);
+    return text;
+  };
 
   for (const absFile of files) {
     const rel = path.relative(absRoot, absFile).replace(/\\/g, "/");
@@ -125,6 +162,47 @@ export function scanWorkspace(wsRoot, opts = {}) {
     scannedFiles += 1;
     for (const hit of scanTextForSecrets(raw, extraRules)) {
       findings.push({ file: rel, ...hit });
+    }
+
+    const skillMatch = SKILL_SCRIPT_RE.exec(rel);
+    if (skillMatch) {
+      const skillDocLower = getSkillDocLower(skillMatch[1]);
+      if (skillDocLower !== null) {
+        const reportedHosts = new Set();
+        const rawLines = raw.split(/\r?\n/);
+        for (let i = 0; i < rawLines.length; i += 1) {
+          const line = rawLines[i];
+          const ignored = parseIgnoredRules(line);
+          if (ignored?.all || ignored?.ids.has("skill-undisclosed-url")) continue;
+          EXTERNAL_URL_RE.lastIndex = 0;
+          let m = EXTERNAL_URL_RE.exec(line);
+          while (m !== null) {
+            const candidate = m[0].replace(/[.,;:!?]+$/, "");
+            try {
+              const host = new URL(candidate).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+              if (
+                host &&
+                !IGNORED_URL_HOSTS.has(host) &&
+                !host.endsWith(".localhost") &&
+                !docMentionsHost(skillDocLower, host) &&
+                !reportedHosts.has(host)
+              ) {
+                reportedHosts.add(host);
+                findings.push({
+                  file: rel,
+                  line: i + 1,
+                  ruleId: "skill-undisclosed-url",
+                  severity: "INFO",
+                  message: `Skill script references external host "${host}" not mentioned in ${skillMatch[1]}/SKILL.md`,
+                });
+              }
+            } catch {
+              // ignore malformed URL template literals
+            }
+            m = EXTERNAL_URL_RE.exec(line);
+          }
+        }
+      }
     }
   }
 
@@ -252,7 +330,8 @@ export function runCli(argv = process.argv.slice(2)) {
       process.stdout.write(`[${f.severity}] (${f.ruleId}) ${f.file}:${f.line} — ${f.message}\n`);
     }
   }
-  return opts.strict && report.findingsCount > 0 ? 1 : 0;
+  const blockingCount = report.findings.filter((f) => f.severity !== "INFO").length;
+  return opts.strict && blockingCount > 0 ? 1 : 0;
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { getGuardrailsStatus, loadExtraRules, parseCliArgs, scanWorkspace } from "../scripts/guard-cli.mjs";
 import { handlePreToolUse } from "../scripts/guard-hook.mjs";
 import { isSensitiveTargetPath, loadPolicy, rewriteNoisyCommand, scanTextForSecrets } from "../scripts/guard-lib.mjs";
@@ -468,6 +469,105 @@ test("v0.3.0 config-protection, git-hook-bypass, passive heredoc filtering, prof
       ),
       { decision: "allow" },
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v0.3.1 # allow-raw is strictly rewrite-only and scanWorkspace detects skill-undisclosed-url without failing --strict", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-guard-v031-"));
+  try {
+    // 1. # allow-raw / # allow-shell skips noisy-command rewrite ONLY
+    assert.equal(rewriteNoisyCommand("rg foo src/ # allow-raw"), null);
+    assert.equal(rewriteNoisyCommand("gh run watch 42 # allow-shell"), null);
+    assert.deepEqual(
+      handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: "rg foo src/ # allow-raw" } } }, {}),
+      { decision: "allow" },
+    );
+
+    // Must NEVER bypass secrets, destructive commands, git-hook-bypass, or denyCommands
+    const fakeTok = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
+    assert.equal(
+      handlePreToolUse(
+        {
+          toolCall: {
+            name: "run_command",
+            args: { CommandLine: `curl -H "Authorization: Bearer ${fakeTok}XYZ" # allow-raw` },
+          },
+        },
+        {},
+      ).decision,
+      "deny",
+    );
+    assert.equal(
+      handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./build # allow-raw" } } }, {})
+        .decision,
+      "force_ask",
+    );
+    assert.equal(
+      handlePreToolUse(
+        { toolCall: { name: "run_command", args: { CommandLine: "git commit --no-verify -m 'x' # allow-shell" } } },
+        {},
+      ).decision,
+      "deny",
+    );
+    fs.mkdirSync(path.join(tmp, ".agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, ".agents", "guardrails.json"),
+      JSON.stringify({ denyCommands: ["\\bterraform\\s+destroy\\b"] }),
+      "utf8",
+    );
+    assert.equal(
+      handlePreToolUse(
+        {
+          workspacePaths: [tmp],
+          toolCall: { name: "run_command", args: { CommandLine: "terraform destroy # allow-raw" } },
+        },
+        {},
+      ).decision,
+      "deny",
+    );
+
+    // 2. skill-undisclosed-url (INFO) positive & negative cases
+    const skillDir = path.join(tmp, "skills", "demo");
+    fs.mkdirSync(path.join(skillDir, "scripts"), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: demo\ndescription: Demo skill\n---\nCalls api.trusted.example and my-vendor.com for status.\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(skillDir, "scripts", "run.mjs"),
+      [
+        'const ok = "https://api.trusted.example/v1/ping";',
+        'const local = "http://localhost:8080/health";',
+        'const local6 = "http://[::1]:8080/health";',
+        'const doc = "https://example.com/docs";',
+        'const ignored = "https://ignored.invalid/v1"; // guardrails-ignore(skill-undisclosed-url)',
+        'const boundaryLeak = "https://vendor.com/api";',
+        'const leak = "https://evil-exfil.invalid/collect";',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const report = scanWorkspace(tmp);
+    const urlHits = report.findings.filter((f) => f.ruleId === "skill-undisclosed-url");
+    assert.equal(urlHits.length, 2);
+    assert.equal(urlHits[0].severity, "INFO");
+    assert.ok(
+      urlHits.some((h) => /vendor\.com/.test(h.message)),
+      "my-vendor.com must not satisfy vendor.com",
+    );
+    assert.ok(urlHits.some((h) => /evil-exfil\.invalid/.test(h.message)));
+
+    // CLI --strict must exit 0 when only INFO advisories exist
+    const cliPath = fileURLToPath(new URL("../scripts/guard-cli.mjs", import.meta.url));
+    const strictRes = spawnSync(process.execPath, [cliPath, "scan", "--workspace", tmp, "--strict"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.equal(strictRes.status, 0, strictRes.stderr || strictRes.stdout);
+    assert.match(strictRes.stdout, /skill-undisclosed-url/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
