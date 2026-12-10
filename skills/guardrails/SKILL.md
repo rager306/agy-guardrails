@@ -31,7 +31,7 @@ node <plugin-root>/scripts/guard-cli.mjs status --workspace . --json
 ```
 
 ## Runtime `PreToolUse` Protections (Automatic While Plugin Is Enabled)
-1. **Secret & PEM Leak Gate (`decision: "deny"`):** blocks writing PEM headers, provider tokens (`ghp_`, `github_pat_`, `sk-`, `AIza`, `AKIA`, `Bearer`), or running commands with literal tokens. Synthetic test-only lines may opt out via `// guardrails-ignore(<rule-id>)`.
+1. **Secret & PEM Leak Gate (`decision: "deny"`):** blocks writing PEM headers, provider tokens (`ghp_`, `github_pat_`, `sk-`, `AIza`, `AKIA`, `Bearer`) across `write_file`, single and multi-edit `edit_file({ Edits })` (`agy >= 1.5.22`), `replace_file_content`, `multi_replace_file_content`, or running commands with literal tokens. Synthetic test-only lines may opt out via `// guardrails-ignore(<rule-id>)`.
 2. **Sensitive File Escalation (`decision: "force_ask"`):** prompts before writing `.env` (excluding `.env.example`/`.sample`/`.template`), `id_rsa`/`id_ed25519`, or `.pem`/`.key` files.
 3. **Destructive Command Escalation (`decision: "force_ask"`):** prompts before `rm -rf`, `git push --force`, `git reset --hard`, `git clean -f`, `DROP TABLE`, `TRUNCATE TABLE`, or `Remove-Item -Recurse -Force`.
 4. **Dirty-File & Large-Shrink Anti-Clobber (`decision: "force_ask"`):** prompts when full overwrite targets a git-dirty file or shrinks an existing file by `> 50%`.
@@ -41,11 +41,13 @@ node <plugin-root>/scripts/guard-cli.mjs status --workspace . --json
 ## Platform Boundaries (Not an OS Sandbox)
 - `agy-guardrails` is a best-effort `PreToolUse` safety net, not an OS or container sandbox; enforce hard security boundaries with OS permissions, containers, and git/CI controls.
 - Under Antigravity `request-review` mode, `PreToolUse` `overwrite` mutations may be ignored by the host (`#575`).
+- Under Antigravity Auto mode, returning `{"decision":"allow"}` does not disable host auto-review prompts when the host itself requests confirmation (`#2338`).
+- On `agy >= 1.5.28`, `force_ask` enforces strict one-time confirmation without an "always allow" bypass.
 - `invoke_subagent` calls can bypass `PreToolUse` `deny` enforcement in affected Antigravity releases (`#640`).
 - Antigravity IDE/ACP surfaces do not guarantee full `PreToolUse` hook parity with CLI; run offline `/guardrails scan` before commits when working from IDE/App surfaces.
 
 ## Configuration (`.agents/guardrails.json` or Env)
-- `AGY_GUARDRAILS_MODE`: `enforce` (default) | `audit` | `off`
+- `AGY_GUARDRAILS_MODE`: `enforce` (default) | `audit` (recommended low-friction mode: passes through with explicit `{"decision":"allow"}` and no command rewrites while keeping `/guardrails scan` active) | `off`
 - `AGY_GUARDRAILS_PASS_DECISION`: `allow` (default) | `ask`
 - `AGY_GUARDRAILS_REWRITE`: `1` (default) | `0`
 - `AGY_GUARDRAILS_CLOBBER`: `1` (default) | `0` (`AGY_GUARDRAILS_CLOBBER_RATIO`, default `0.5`)

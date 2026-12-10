@@ -572,3 +572,76 @@ test("v0.3.1 # allow-raw is strictly rewrite-only and scanWorkspace detects skil
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v0.3.2 edit_file multi-edit Edits[] scans all replacements for secrets and PEM headers", () => {
+  const fakeTok = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
+  const pemHdr = ["-----BEGIN ", "EC PRIVATE KEY-----"].join("");
+
+  const deniedTok = handlePreToolUse(
+    {
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: "src/app.mjs",
+          Edits: [
+            { Target: "const a = 1;", Replacement: "const a = 2;" },
+            { Target: "const k = '';", Replacement: `const k = "${fakeTok}";` },
+          ],
+        },
+      },
+    },
+    {},
+  );
+  assert.equal(deniedTok.decision, "deny");
+  assert.match(deniedTok.reason, /provider-token/);
+
+  const deniedPem = handlePreToolUse(
+    {
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: "src/cert.mjs",
+          Edits: [
+            { Target: "const x = 1;", Replacement: "const x = 2;" },
+            { Target: "const key = '';", Replacement: pemHdr },
+          ],
+        },
+      },
+    },
+    {},
+  );
+  assert.equal(deniedPem.decision, "deny");
+  assert.match(deniedPem.reason, /private-key-pem/);
+
+  // Scoped guardrails-ignore and audit mode still work on multi-edit
+  assert.deepEqual(
+    handlePreToolUse(
+      {
+        toolCall: {
+          name: "edit_file",
+          args: {
+            Path: "tests/fixture.mjs",
+            Edits: [{ Target: "x", Replacement: `const k = "${fakeTok}"; // guardrails-ignore(provider-token)` }],
+          },
+        },
+      },
+      {},
+    ),
+    { decision: "allow" },
+  );
+  assert.deepEqual(
+    handlePreToolUse(
+      {
+        toolCall: {
+          name: "edit_file",
+          args: {
+            Path: "src/app.mjs",
+            Edits: [{ Target: "x", Replacement: `const k = "${fakeTok}";` }],
+          },
+        },
+      },
+      { AGY_GUARDRAILS_MODE: "audit" },
+    ),
+    { decision: "allow" },
+  );
+});

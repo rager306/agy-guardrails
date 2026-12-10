@@ -40,7 +40,21 @@ function collectWriteText(toolName, args) {
   if (FULL_WRITE_TOOLS.has(toolName)) {
     return String(args?.Content ?? args?.CodeContent ?? "");
   }
-  if (toolName === "edit_file" || toolName === "replace_file_content") {
+  if (toolName === "edit_file") {
+    const parts = [];
+    if (args?.Replacement != null) parts.push(String(args.Replacement));
+    if (args?.ReplacementContent != null) parts.push(String(args.ReplacementContent));
+    if (Array.isArray(args?.Edits)) {
+      for (const edit of args.Edits) {
+        if (edit && typeof edit === "object") {
+          const rep = edit.Replacement ?? edit.ReplacementContent;
+          if (rep != null) parts.push(String(rep));
+        }
+      }
+    }
+    return parts.join("\n");
+  }
+  if (toolName === "replace_file_content") {
     return String(args?.Replacement ?? args?.ReplacementContent ?? "");
   }
   if (toolName === "multi_replace_file_content" && Array.isArray(args?.ReplacementChunks)) {

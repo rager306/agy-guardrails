@@ -2,6 +2,14 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.3.2] - 2026-12-10
+
+### Fixed
+- **Multi-edit `edit_file({ Edits })` secret/PEM bypass (`scripts/guard-hook.mjs`):** Updated `collectWriteText()` to inspect every `Replacement` / `ReplacementContent` item inside `args.Edits[]` (`agy >= 1.5.22`), preventing secrets or PEM private keys in batch edits from bypassing the leak gate.
+
+### Documentation
+- Documented `AGY_GUARDRAILS_MODE=audit` soft rollout, Antigravity Auto mode auto-review prompt behavior (`#2338`), and `agy >= 1.5.28` strict one-time `force_ask` confirmation in `README.md` and `skills/guardrails/SKILL.md`.
+
 ## [0.3.1] - 2026-12-08
 
 ### Added
