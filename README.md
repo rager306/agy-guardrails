@@ -17,7 +17,8 @@ agy plugin install https://github.com/rager306/agy-guardrails
 3. **Destructive Command Escalation (`decision: "force_ask"`):** Prompts before `rm -rf`, `git push --force`, `git reset --hard`, `git clean -f`, `DROP TABLE`, `TRUNCATE TABLE`, or `Remove-Item -Recurse -Force`.
 4. **Dirty-File, Large-Shrink & Full-Rewrite Anti-Clobber (`decision: "force_ask"`):** Prompts when a full file overwrite targets a file with uncommitted git edits, shrinks an existing file by `> 50%`, or rewrites an existing `>= 500`-line file wholesale (steering toward targeted `edit_file` diffs).
 5. **Conservative Noisy-Command Output Bounding (`decision: "allow"` + `overwrite`):** Adds `--compact`, `-L error`, `--max-count 80`, `-m 80`, `-n 40`, or `-q` on simple non-chained commands (`gh run watch`, `cargo deny`, `rg`, `git grep`, `grep`, `git log`, `docker compose pull`).
-6. **Offline `/guardrails` CLI (`scripts/guard-cli.mjs`):** Run `scan` (with optional `--extra-rules <json>`, `--json`, `--strict`), `status` (detects overlapping global `workflow-hygiene-command-guard` hooks), or `stats` (aggregates secret-redacted `audit.jsonl` triggers and `last-seen.json` liveness across CLI/App/IDE surfaces).
+6. **Opt-in `gemini-decision-2` Gray-Zone Verifier (`AGY_GUARDRAILS_DECISION_GATE=on` or `~/.gemini/config/decision.json` `guardrailsGrayZone.enabled: true`):** Adds zero latency (`0 ms` / `$0`) on clear `allow` paths, hard `deny` rules (secrets, `denyPaths`, `denyCommands`, `git-hook-bypass`), and `sensitive-file` writes. On ambiguous `force_ask` hits (e.g., `rm -rf`, `config-tampering`, anti-clobber), runs one bounded (`<= 2.2 s`) redacted `v1beta/decisions` call (`is_benign_false_positive` + `is_destructive_or_injection` + `risk_level`): escalates malicious/prompt-injected actions to `deny`, optionally downgrades high-confidence localized false positives (`rm -rf ./dist`) to `allow`, and always fails closed to `force_ask` on timeout or API error.
+7. **Offline `/guardrails` CLI (`scripts/guard-cli.mjs`):** Run `scan` (with optional `--extra-rules <json>`, `--json`, `--strict`), `status` (detects overlapping global `workflow-hygiene-command-guard` hooks), or `stats` (aggregates secret-redacted `audit.jsonl` triggers and `last-seen.json` liveness across CLI/App/IDE surfaces).
 
 > **Soft Rollout & Platform Note:** Set `AGY_GUARDRAILS_MODE=audit` for low-friction pass-through (`{"decision":"allow"}`, no command rewrites) while keeping offline `/guardrails scan` enabled. Under Antigravity Auto mode, returning `allow` does not override host-initiated auto-review prompts (`#2338`).
 
@@ -34,6 +35,7 @@ agy plugin install https://github.com/rager306/agy-guardrails
 | `AGY_GUARDRAILS_SENSITIVE_FILES` | `1` | Set to `0` to disable sensitive filename escalation |
 | `AGY_GUARDRAILS_DESTRUCTIVE` | `1` | Set to `0` to disable destructive command escalation |
 | `AGY_GUARDRAILS_AUDIT_LOG` | `PLUGIN_DATA/audit.jsonl` | Custom audit JSONL path, or `0` to disable `audit.jsonl` ring telemetry |
+| `AGY_GUARDRAILS_DECISION_GATE` | `off` | Set to `on` (or `guardrailsGrayZone.enabled: true` in `~/.gemini/config/decision.json`) for opt-in `gemini-decision-2` gray-zone `force_ask` verification (reads API key exclusively from `GEMINI_API_KEY` / configured `apiKeyEnv`) |
 
 ## Development & Verification
 

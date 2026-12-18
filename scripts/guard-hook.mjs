@@ -8,6 +8,12 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_GUARD_DECISION_TIMEOUT_MS,
+  evaluateGuardrailsGrayZone,
+  GRAY_ZONE_ELIGIBLE_RULES,
+  resolveGuardrailsDecisionEnabled,
+} from "./guard-decision.mjs";
+import {
   appendAuditEvent,
   checkDirtyOrLargeShrink,
   installHookWatchdog,
@@ -74,10 +80,13 @@ function resolveShortConvId(payload) {
   return raw ? raw.slice(0, 8) : "";
 }
 
-function recordAudit(auditPath, { payload, wsRoot, policy, tool, decision, wouldDecision, ruleId, target }) {
+function recordAudit(
+  auditPath,
+  { payload, wsRoot, policy, tool, decision, wouldDecision, ruleId, target, decisionGate },
+) {
   if (!auditPath) return;
   const ts = new Date().toISOString();
-  appendAuditEvent(auditPath, {
+  const event = {
     ts,
     v: PLUGIN_VERSION,
     mode: policy.mode,
@@ -89,15 +98,19 @@ function recordAudit(auditPath, { payload, wsRoot, policy, tool, decision, would
     target: String(target || ""),
     ws: wsRoot ? path.basename(wsRoot) : "",
     convId: resolveShortConvId(payload),
-  });
+  };
+  if (decisionGate && typeof decisionGate === "object") {
+    event.decisionGate = decisionGate;
+  }
+  appendAuditEvent(auditPath, event);
   touchLastSeen(auditPath, { ts, v: PLUGIN_VERSION, mode: policy.mode, profile: policy.profile, tool });
 }
 
-export function handlePreToolUse(payload, env = process.env) {
+function evaluateDeterministicPreToolUse(payload, env = process.env) {
   const wsRoot = resolveWorkspace(payload);
   const policy = loadPolicy(wsRoot, env);
   const pass = { decision: policy.passDecision };
-  if (policy.mode === "off") return pass;
+  if (policy.mode === "off") return { response: pass, hit: null, grayZone: null, auditPath: "", policy, wsRoot };
 
   const auditPath = resolveAuditLogPath(env);
   const toolName = String(payload?.toolCall?.name || "")
@@ -108,8 +121,16 @@ export function handlePreToolUse(payload, env = process.env) {
   const disabled = new Set(Array.isArray(policy.disabledRules) ? policy.disabledRules : []);
   const isRuleDisabled = (id) => disabled.has(String(id || "").toLowerCase());
 
-  const logHit = (wouldDecision, ruleId, target, actualDecision = enforce ? wouldDecision : policy.passDecision) => {
-    recordAudit(auditPath, {
+  const makeResult = (
+    response,
+    wouldDecision,
+    ruleId,
+    target,
+    actualDecision = enforce ? wouldDecision : policy.passDecision,
+    grayZone = null,
+  ) => ({
+    response,
+    hit: {
       payload,
       wsRoot,
       policy,
@@ -118,8 +139,13 @@ export function handlePreToolUse(payload, env = process.env) {
       wouldDecision,
       ruleId,
       target,
-    });
-  };
+    },
+    grayZone: enforce && actualDecision === "force_ask" && GRAY_ZONE_ELIGIBLE_RULES.has(ruleId) ? grayZone : null,
+    auditPath,
+    policy,
+    wsRoot,
+    toolName,
+  });
 
   // 1. File write & edit guards (strictest first: denyPaths -> secret deny -> sensitive force_ask -> config-tampering -> anti-clobber)
   if (FULL_WRITE_TOOLS.has(toolName) || EDIT_TOOLS.has(toolName)) {
@@ -129,28 +155,26 @@ export function handlePreToolUse(payload, env = process.env) {
     const content = collectWriteText(toolName, args);
 
     if (policy.denyPaths.length > 0 && targetAbs && isSensitiveTargetPath(targetAbs, policy.denyPaths, wsRoot)) {
-      logHit("deny", "deny-path", targetBase);
-      if (enforce) {
-        return {
-          decision: "deny",
-          reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked write to denied path (${targetBase}) per .agents/guardrails.json denyPaths.`,
-        };
-      }
-      return pass;
+      const response = enforce
+        ? {
+            decision: "deny",
+            reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked write to denied path (${targetBase}) per .agents/guardrails.json denyPaths.`,
+          }
+        : pass;
+      return makeResult(response, "deny", "deny-path", targetBase);
     }
 
     if (policy.blockSecrets && content) {
       const hits = scanTextForSecrets(content).filter((h) => !isRuleDisabled(h.ruleId));
       if (hits.length > 0) {
         const first = hits[0];
-        logHit("deny", first.ruleId, targetBase);
-        if (enforce) {
-          return {
-            decision: "deny",
-            reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked secret leak (${first.ruleId} at line ${first.line}): ${first.message}. Use // guardrails-ignore(${first.ruleId}) only on synthetic test fixtures.`,
-          };
-        }
-        return pass;
+        const response = enforce
+          ? {
+              decision: "deny",
+              reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked secret leak (${first.ruleId} at line ${first.line}): ${first.message}. Use // guardrails-ignore(${first.ruleId}) only on synthetic test fixtures.`,
+            }
+          : pass;
+        return makeResult(response, "deny", first.ruleId, targetBase);
       }
     }
 
@@ -160,14 +184,13 @@ export function handlePreToolUse(payload, env = process.env) {
       targetAbs &&
       isSensitiveTargetPath(targetAbs, policy.sensitiveFilePatterns, wsRoot)
     ) {
-      logHit("force_ask", "sensitive-file", targetBase);
-      if (enforce) {
-        return {
-          decision: "force_ask",
-          reason: `[agy-guardrails@${PLUGIN_VERSION}] Write targets sensitive credential/env file: ${targetBase}`,
-        };
-      }
-      return pass;
+      const response = enforce
+        ? {
+            decision: "force_ask",
+            reason: `[agy-guardrails@${PLUGIN_VERSION}] Write targets sensitive credential/env file: ${targetBase}`,
+          }
+        : pass;
+      return makeResult(response, "force_ask", "sensitive-file", targetBase);
     }
 
     if (
@@ -177,59 +200,65 @@ export function handlePreToolUse(payload, env = process.env) {
       isProtectedConfigModification(targetAbs)
     ) {
       const cfgDecision = policy.profile === "strict" ? "deny" : "force_ask";
-      logHit(cfgDecision, "config-tampering", targetBase);
-      if (enforce) {
-        return {
-          decision: cfgDecision,
-          reason: `[agy-guardrails@${PLUGIN_VERSION}] Linter/formatter config protection (config-tampering): modifying existing ${targetBase}; fix the source code instead or confirm intentional config change.`,
-        };
-      }
-      return pass;
+      const reason = `[agy-guardrails@${PLUGIN_VERSION}] Linter/formatter config protection (config-tampering): modifying existing ${targetBase}; fix the source code instead or confirm intentional config change.`;
+      const response = enforce ? { decision: cfgDecision, reason } : pass;
+      return makeResult(
+        response,
+        cfgDecision,
+        "config-tampering",
+        targetBase,
+        enforce ? cfgDecision : policy.passDecision,
+        {
+          tool: toolName,
+          ruleId: "config-tampering",
+          target: targetBase,
+          detail: `${toolName} targeting linter/formatter config ${targetBase} (payload bytes: ${Buffer.byteLength(content, "utf8")})`,
+          reason,
+        },
+      );
     }
 
     const isOverwrite = FULL_WRITE_TOOLS.has(toolName) && args?.Overwrite !== false && args?.Append !== true;
     if (policy.guardDirtyOverwrite && isOverwrite && targetAbs && typeof content === "string") {
       const clobber = checkDirtyOrLargeShrink(targetAbs, content, policy);
       if (clobber && !isRuleDisabled(clobber.code)) {
-        logHit("force_ask", clobber.code, targetBase);
-        if (enforce) {
-          return {
-            decision: "force_ask",
-            reason: `[agy-guardrails@${PLUGIN_VERSION}] Anti-clobber (${clobber.code}): ${clobber.reason}`,
-          };
-        }
-        return pass;
+        const reason = `[agy-guardrails@${PLUGIN_VERSION}] Anti-clobber (${clobber.code}): ${clobber.reason}`;
+        const response = enforce ? { decision: "force_ask", reason } : pass;
+        return makeResult(
+          response,
+          "force_ask",
+          clobber.code,
+          targetBase,
+          enforce ? "force_ask" : policy.passDecision,
+          {
+            tool: toolName,
+            ruleId: clobber.code,
+            target: targetBase,
+            detail: `${toolName} full overwrite on ${targetBase}: ${clobber.reason}`,
+            reason,
+          },
+        );
       }
     }
 
-    if (auditPath) {
-      touchLastSeen(auditPath, {
-        ts: new Date().toISOString(),
-        v: PLUGIN_VERSION,
-        mode: policy.mode,
-        profile: policy.profile,
-        tool: toolName,
-      });
-    }
-    return pass;
+    return { response: pass, hit: null, grayZone: null, auditPath, policy, wsRoot, toolName };
   }
 
   // 2. Shell command guards (denyCommands, inline secret leaks, git hook bypass, destructive commands, noisy-command overwrite)
   if (toolName === "run_command") {
     const cmd = typeof args?.CommandLine === "string" ? args.CommandLine : "";
-    if (!cmd.trim()) return pass;
+    if (!cmd.trim()) return { response: pass, hit: null, grayZone: null, auditPath: "", policy, wsRoot, toolName };
 
     if (policy.denyCommands.length > 0) {
       const deniedPat = matchDenyPattern(cmd, policy.denyCommands);
       if (deniedPat) {
-        logHit("deny", "deny-command", redactSnippetForAudit(cmd, 72));
-        if (enforce) {
-          return {
-            decision: "deny",
-            reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked command matching .agents/guardrails.json denyCommands (${deniedPat}).`,
-          };
-        }
-        return pass;
+        const response = enforce
+          ? {
+              decision: "deny",
+              reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked command matching .agents/guardrails.json denyCommands (${deniedPat}).`,
+            }
+          : pass;
+        return makeResult(response, "deny", "deny-command", redactSnippetForAudit(cmd, 72));
       }
     }
 
@@ -239,14 +268,13 @@ export function handlePreToolUse(payload, env = process.env) {
         const first = hits[0];
         // Never log command arguments when a literal secret was matched — log executable head only.
         const cmdBin = (cmd.trim().split(/\s+/)[0] || "cmd").slice(0, 32);
-        logHit("deny", first.ruleId, cmdBin);
-        if (enforce) {
-          return {
-            decision: "deny",
-            reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked command containing literal secret (${first.ruleId}): ${first.message}.`,
-          };
-        }
-        return pass;
+        const response = enforce
+          ? {
+              decision: "deny",
+              reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked command containing literal secret (${first.ruleId}): ${first.message}.`,
+            }
+          : pass;
+        return makeResult(response, "deny", first.ruleId, cmdBin);
       }
     }
 
@@ -254,75 +282,169 @@ export function handlePreToolUse(payload, env = process.env) {
       const bypass = matchGitHookBypass(cmd);
       if (bypass) {
         const bypassDecision = policy.profile === "minimal" ? "force_ask" : "deny";
-        logHit(bypassDecision, bypass.id, redactSnippetForAudit(cmd, 72));
-        if (enforce) {
-          return {
-            decision: bypassDecision,
-            reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked ${bypass.id}: ${bypass.message}. Fix the failing hook check instead of skipping hooks.`,
-          };
-        }
-        return pass;
+        const response = enforce
+          ? {
+              decision: bypassDecision,
+              reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked ${bypass.id}: ${bypass.message}. Fix the failing hook check instead of skipping hooks.`,
+            }
+          : pass;
+        return makeResult(response, bypassDecision, bypass.id, redactSnippetForAudit(cmd, 72));
       }
     }
 
     if (policy.guardDestructiveCommands) {
       const danger = matchDestructiveCommand(cmd);
       if (danger && !isRuleDisabled(danger.id)) {
-        logHit("force_ask", danger.id, redactSnippetForAudit(cmd, 72));
-        if (enforce) {
-          return {
-            decision: "force_ask",
-            reason: `[agy-guardrails@${PLUGIN_VERSION}] Destructive command (${danger.id}): ${danger.message}. Confirm before executing.`,
-          };
-        }
-        return pass;
+        const reason = `[agy-guardrails@${PLUGIN_VERSION}] Destructive command (${danger.id}): ${danger.message}. Confirm before executing.`;
+        const response = enforce ? { decision: "force_ask", reason } : pass;
+        return makeResult(
+          response,
+          "force_ask",
+          danger.id,
+          redactSnippetForAudit(cmd, 72),
+          enforce ? "force_ask" : policy.passDecision,
+          {
+            tool: toolName,
+            ruleId: danger.id,
+            target: redactSnippetForAudit(cmd, 72),
+            detail: cmd,
+            reason,
+          },
+        );
       }
     }
 
     if (policy.rewriteNoisyCommands) {
       const rewritten = rewriteNoisyCommand(cmd);
       if (rewritten) {
-        logHit("rewrite", `rewrite:${rewritten.reason}`, redactSnippetForAudit(cmd, 72), policy.passDecision);
-        if (enforce) {
-          return {
-            decision: policy.passDecision,
-            overwrite: { CommandLine: rewritten.command },
-          };
-        }
-        return pass;
+        const response = enforce
+          ? {
+              decision: policy.passDecision,
+              overwrite: { CommandLine: rewritten.command },
+            }
+          : pass;
+        return makeResult(
+          response,
+          "rewrite",
+          `rewrite:${rewritten.reason}`,
+          redactSnippetForAudit(cmd, 72),
+          policy.passDecision,
+        );
       }
     }
 
-    if (auditPath) {
-      touchLastSeen(auditPath, {
-        ts: new Date().toISOString(),
-        v: PLUGIN_VERSION,
-        mode: policy.mode,
-        profile: policy.profile,
-        tool: toolName,
-      });
-    }
-    return pass;
+    return { response: pass, hit: null, grayZone: null, auditPath, policy, wsRoot, toolName };
   }
 
-  if (auditPath) {
-    touchLastSeen(auditPath, {
-      ts: new Date().toISOString(),
-      v: PLUGIN_VERSION,
-      mode: policy.mode,
-      profile: policy.profile,
-      tool: toolName || "other",
-    });
+  return { response: pass, hit: null, grayZone: null, auditPath, policy, wsRoot, toolName: toolName || "other" };
+}
+
+function finalizeAudit(evalRes, decisionGateMeta = null) {
+  if (!evalRes.auditPath) return;
+  if (evalRes.hit) {
+    recordAudit(evalRes.auditPath, { ...evalRes.hit, decisionGate: decisionGateMeta });
+    return;
   }
-  return pass;
+  touchLastSeen(evalRes.auditPath, {
+    ts: new Date().toISOString(),
+    v: PLUGIN_VERSION,
+    mode: evalRes.policy.mode,
+    profile: evalRes.policy.profile,
+    tool: evalRes.toolName || "other",
+  });
+}
+
+export function handlePreToolUse(payload, env = process.env) {
+  const evalRes = evaluateDeterministicPreToolUse(payload, env);
+  finalizeAudit(evalRes);
+  return evalRes.response;
+}
+
+/**
+ * Async `PreToolUse` entrypoint that layers opt-in `gemini-decision-2` gray-zone
+ * verification ONLY on eligible `force_ask` hits (`0ms` / `$0` on `allow` and hard `deny`).
+ * Fails closed to the deterministic `force_ask` response on any error or timeout.
+ */
+export async function handlePreToolUseAsync(payload, env = process.env, opts = {}) {
+  const evalRes = evaluateDeterministicPreToolUse(payload, env);
+  if (typeof opts.setFallback === "function") {
+    opts.setFallback(evalRes.response);
+  }
+  if (!evalRes.grayZone) {
+    finalizeAudit(evalRes);
+    return evalRes.response;
+  }
+
+  let enabled = false;
+  try {
+    enabled = resolveGuardrailsDecisionEnabled(env, opts);
+  } catch {
+    finalizeAudit(evalRes);
+    return evalRes.response;
+  }
+  if (!enabled) {
+    finalizeAudit(evalRes);
+    return evalRes.response;
+  }
+
+  const effectiveOpts = { ...opts };
+  if (Number.isFinite(opts.deadlineAt)) {
+    const remainingMs = Math.floor(opts.deadlineAt - Date.now() - 350);
+    if (remainingMs < 400) {
+      finalizeAudit(evalRes, { status: "budget_exceeded" });
+      return evalRes.response;
+    }
+    const requested = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : DEFAULT_GUARD_DECISION_TIMEOUT_MS;
+    effectiveOpts.timeoutMs = Math.min(requested, remainingMs);
+  }
+
+  let gate;
+  try {
+    gate = await evaluateGuardrailsGrayZone(evalRes.grayZone, env, effectiveOpts);
+  } catch {
+    finalizeAudit(evalRes, { status: "gate_exception" });
+    return evalRes.response;
+  }
+  const decisionGateMeta = {
+    status: gate.status,
+    ...(gate.model ? { model: gate.model } : {}),
+    ...(typeof gate.pBenign === "number" ? { pBenign: gate.pBenign } : {}),
+    ...(typeof gate.pMalicious === "number" ? { pMalicious: gate.pMalicious } : {}),
+    ...(typeof gate.riskScore === "number" ? { riskScore: gate.riskScore } : {}),
+    ...(typeof gate.latencyMs === "number" ? { latencyMs: gate.latencyMs } : {}),
+  };
+
+  if (gate.ok && gate.action === "escalate_deny") {
+    const escalated = {
+      decision: "deny",
+      reason: `${evalRes.response.reason} [decision-2 escalated to deny: pMalicious=${gate.pMalicious}, risk=${gate.riskScore ?? "n/a"}]`,
+    };
+    if (evalRes.hit) evalRes.hit.decision = "deny";
+    finalizeAudit(evalRes, decisionGateMeta);
+    return escalated;
+  }
+
+  if (gate.ok && gate.action === "downgrade_allow") {
+    const downgraded = { decision: evalRes.policy.passDecision };
+    if (evalRes.hit) evalRes.hit.decision = evalRes.policy.passDecision;
+    finalizeAudit(evalRes, decisionGateMeta);
+    return downgraded;
+  }
+
+  finalizeAudit(evalRes, decisionGateMeta);
+  return evalRes.response;
 }
 
 export async function runCli() {
+  const deadlineAt = Date.now() + 4_500;
   const stopWatchdog = installHookWatchdog(4_500);
   try {
     const raw = (await readBoundedStdinAsync()).trim();
     const payload = raw ? JSON.parse(raw) : {};
-    const out = handlePreToolUse(payload && typeof payload === "object" ? payload : {}, process.env);
+    const out = await handlePreToolUseAsync(payload && typeof payload === "object" ? payload : {}, process.env, {
+      deadlineAt,
+      setFallback: stopWatchdog.setFallback,
+    });
     process.stdout.write(`${JSON.stringify(out)}\n`);
     return 0;
   } catch {

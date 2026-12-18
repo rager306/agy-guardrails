@@ -2,6 +2,14 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.4.0] - 2026-12-18
+
+### Added
+- **Opt-in `gemini-decision-2` gray-zone `PreToolUse` verifier (`scripts/guard-decision.mjs`, `handlePreToolUseAsync`):**
+  - Adds zero latency (`0 ms` / `$0`) on clear `allow` paths, hard `deny` rules (`deny-path`, `deny-command`, secrets/PEM, `git-hook-bypass`, `strict` `config-tampering`), and `sensitive-file` credential writes.
+  - Fires only on ambiguous `force_ask` hits when opted in via `AGY_GUARDRAILS_DECISION_GATE=on` or `guardrailsGrayZone.enabled: true` in `<GEMINI_HOME>/config/decision.json` (`~/.omp/agent/decision.json` fallback; literal `apiKey` fields are ignored and keys are read exclusively from `env[apiKeyEnv]`).
+  - Runs one bounded (`<= 2.2 s`) redacted `v1beta/decisions` call (`is_benign_false_positive` + `is_destructive_or_injection` + `risk_level`): escalates malicious/prompt-injected commands to `deny`, downgrades high-confidence localized false positives (`rm -rf ./dist`, non-catastrophic rules only) to `allow`, records compact `decisionGate` metadata in `audit.jsonl`, and always fails closed to `force_ask` on error, timeout, or missing key.
+
 ## [0.3.3] - 2026-12-18
 
 ### Added

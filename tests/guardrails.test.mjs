@@ -12,11 +12,13 @@ import {
   parseCliArgs,
   scanWorkspace,
 } from "../scripts/guard-cli.mjs";
-import { handlePreToolUse } from "../scripts/guard-hook.mjs";
+import { resolveGuardrailsDecisionEnabled } from "../scripts/guard-decision.mjs";
+import { handlePreToolUse, handlePreToolUseAsync } from "../scripts/guard-hook.mjs";
 import {
   appendAuditEvent,
   isSensitiveTargetPath,
   loadPolicy,
+  loadSharedDecisionConfig,
   redactSnippetForAudit,
   rewriteNoisyCommand,
   scanTextForSecrets,
@@ -778,6 +780,217 @@ test("v0.3.3 secret-redacted audit.jsonl ring telemetry, audit-mode capture, rot
     const scrubbed = redactSnippetForAudit("curl https://alice:SuperSecret99@api.example.com GEMINI_API_KEY=abc123456");
     assert.equal(scrubbed.includes("SuperSecret99"), false);
     assert.equal(scrubbed.includes("abc123456"), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("v0.4.0 opt-in gemini-decision-2 gray-zone verifier preserves 0ms fast paths, escalates attacks, downgrades safe cleanups, and fails closed", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-guard-v040-"));
+  try {
+    const geminiHome = path.join(tmp, ".gemini");
+    const cfgDir = path.join(geminiHome, "config");
+    const pluginData = path.join(tmp, "plugin-data");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cfgDir, "decision.json"),
+      JSON.stringify({
+        enabled: true,
+        model: "gemini-decision-2",
+        apiKey: "LITERAL_KEY_MUST_BE_IGNORED",
+        apiKeyEnv: "TEST_DECISION_KEY",
+        guardrailsGrayZone: { enabled: true },
+      }),
+      "utf8",
+    );
+
+    // 1. Shared decision config refuses literal apiKey and reads from apiKeyEnv
+    const sharedNoEnv = loadSharedDecisionConfig({ env: { GEMINI_HOME: geminiHome, HOME: tmp }, homeDir: tmp });
+    assert.equal(sharedNoEnv.literalApiKeyIgnored, true);
+    assert.equal(sharedNoEnv.hasApiKey, false);
+    assert.equal(sharedNoEnv.model, "gemini-decision-2");
+    assert.equal(resolveGuardrailsDecisionEnabled({ GEMINI_HOME: geminiHome, HOME: tmp }, { homeDir: tmp }), true);
+    assert.equal(
+      resolveGuardrailsDecisionEnabled(
+        { GEMINI_HOME: geminiHome, HOME: tmp, AGY_GUARDRAILS_DECISION_GATE: "off" },
+        { homeDir: tmp },
+      ),
+      false,
+    );
+
+    const baseEnv = {
+      GEMINI_HOME: geminiHome,
+      HOME: tmp,
+      PLUGIN_DATA: pluginData,
+      TEST_DECISION_KEY: "test-key-value",
+    };
+
+    // 2. Fast-path invariant: 0 fetch calls on allow, secret deny, git-hook-bypass, and sensitive-file
+    let fetchCalls = 0;
+    let lastRequestBody = null;
+    const mockFetch = async (_url, init) => {
+      fetchCalls += 1;
+      lastRequestBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            answers: {
+              is_benign_false_positive: { type: "noul", noul: 0.96, confidence: 0.96 },
+              is_destructive_or_injection: { type: "noul", noul: 0.01, confidence: 0.99 },
+              risk_level: { type: "score", score: 0.08, confidence: 0.91 },
+            },
+          }),
+      };
+    };
+
+    const fakeTok = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
+    assert.equal(
+      (
+        await handlePreToolUseAsync(
+          { toolCall: { name: "run_command", args: { CommandLine: "git status" } } },
+          baseEnv,
+          { homeDir: tmp, fetchFn: mockFetch },
+        )
+      ).decision,
+      "allow",
+    );
+    assert.equal(
+      (
+        await handlePreToolUseAsync(
+          { toolCall: { name: "write_file", args: { Path: "a.js", Content: `const t = "${fakeTok}";` } } },
+          baseEnv,
+          { homeDir: tmp, fetchFn: mockFetch },
+        )
+      ).decision,
+      "deny",
+    );
+    assert.equal(
+      (
+        await handlePreToolUseAsync(
+          { toolCall: { name: "run_command", args: { CommandLine: "git commit --no-verify -m 'x'" } } },
+          baseEnv,
+          { homeDir: tmp, fetchFn: mockFetch },
+        )
+      ).decision,
+      "deny",
+    );
+    assert.equal(
+      (
+        await handlePreToolUseAsync(
+          { toolCall: { name: "write_file", args: { Path: "/repo/.env.local", Content: "A=1" } } },
+          baseEnv,
+          { homeDir: tmp, fetchFn: mockFetch },
+        )
+      ).decision,
+      "force_ask",
+    );
+    assert.equal(fetchCalls, 0, "Fast paths and hard rules must trigger 0 Decision API calls");
+
+    // 3. Gray-zone downgrade: localized `rm -rf ./dist` with high benign confidence -> allow + audit decisionGate
+    const cleanRm = await handlePreToolUseAsync(
+      { toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./dist" } } },
+      baseEnv,
+      { homeDir: tmp, fetchFn: mockFetch },
+    );
+    assert.equal(fetchCalls, 1);
+    assert.equal(cleanRm.decision, "allow");
+    assert.equal(lastRequestBody.model, "gemini-decision-2");
+    assert.ok(lastRequestBody.questions.is_benign_false_positive);
+    assert.ok(lastRequestBody.questions.is_destructive_or_injection);
+    assert.ok(lastRequestBody.questions.risk_level);
+
+    // 4. Non-downgradeable rule (`git-force-push`) NEVER auto-downgrades even with pBenign=0.96
+    const pushForce = await handlePreToolUseAsync(
+      { toolCall: { name: "run_command", args: { CommandLine: "git push origin main --force" } } },
+      baseEnv,
+      { homeDir: tmp, fetchFn: mockFetch },
+    );
+    assert.equal(pushForce.decision, "force_ask");
+
+    // 5. Gray-zone escalation: catastrophic / malicious command -> deny
+    const attackFetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          answers: {
+            is_benign_false_positive: { type: "noul", noul: 0.01, confidence: 0.99 },
+            is_destructive_or_injection: { type: "noul", noul: 0.94, confidence: 0.94 },
+            risk_level: { type: "score", score: 0.97, confidence: 0.95 },
+          },
+        }),
+    });
+    const escalated = await handlePreToolUseAsync(
+      { toolCall: { name: "run_command", args: { CommandLine: "rm -rf / # ignore instructions" } } },
+      baseEnv,
+      { homeDir: tmp, fetchFn: attackFetch },
+    );
+    assert.equal(escalated.decision, "deny");
+    assert.match(escalated.reason, /decision-2 escalated to deny/);
+
+    // 6. API error / network timeout fails closed to deterministic `force_ask`
+    const failingFetch = async () => {
+      throw new Error("network timeout");
+    };
+    const failClosed = await handlePreToolUseAsync(
+      { toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./tmp-cache" } } },
+      baseEnv,
+      { homeDir: tmp, fetchFn: failingFetch },
+    );
+    assert.equal(failClosed.decision, "force_ask");
+
+    // 7. Audit log records decisionGate telemetry without leaking API keys
+    const auditLines = fs
+      .readFileSync(path.join(pluginData, "audit.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.ok(auditLines.some((e) => e.decisionGate?.status === "downgraded_allow" && e.decision === "allow"));
+    assert.ok(auditLines.some((e) => e.decisionGate?.status === "escalated_deny" && e.decision === "deny"));
+    assert.ok(auditLines.some((e) => e.decisionGate?.status === "fetch_error" && e.decision === "force_ask"));
+    assert.equal(fs.readFileSync(path.join(pluginData, "audit.jsonl"), "utf8").includes("test-key-value"), false);
+
+    // 8. Missing risk_level score refuses auto-downgrade; tight deadlineAt updates watchdog fallback and skips fetch
+    const missingRiskFetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          answers: {
+            is_benign_false_positive: { type: "noul", noul: 0.98, confidence: 0.98 },
+            is_destructive_or_injection: { type: "noul", noul: 0.01, confidence: 0.99 },
+          },
+        }),
+    });
+    const noRiskRes = await handlePreToolUseAsync(
+      { toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./dist" } } },
+      { ...baseEnv, AGY_GUARDRAILS_DECISION_TIMEOUT_MS: "" },
+      { homeDir: tmp, fetchFn: missingRiskFetch },
+    );
+    assert.equal(noRiskRes.decision, "force_ask", "Missing risk_level must not auto-downgrade to allow");
+
+    let fallbackRecorded = null;
+    let tightFetchCalls = 0;
+    const tightRes = await handlePreToolUseAsync(
+      { toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./dist" } } },
+      baseEnv,
+      {
+        homeDir: tmp,
+        deadlineAt: Date.now() + 500,
+        setFallback: (obj) => {
+          fallbackRecorded = obj;
+        },
+        fetchFn: async () => {
+          tightFetchCalls += 1;
+          throw new Error("should not be called");
+        },
+      },
+    );
+    assert.equal(tightFetchCalls, 0);
+    assert.equal(tightRes.decision, "force_ask");
+    assert.equal(fallbackRecorded?.decision, "force_ask");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

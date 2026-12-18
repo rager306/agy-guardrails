@@ -43,7 +43,8 @@ Optional flags: `--audit-file <path>`, `--days <N>`, `--limit <N>`, `--json`. Re
 3. **Destructive Command Escalation (`decision: "force_ask"`):** prompts before `rm -rf`, `git push --force`, `git reset --hard`, `git clean -f`, `DROP TABLE`, `TRUNCATE TABLE`, or `Remove-Item -Recurse -Force`.
 4. **Dirty-File & Large-Shrink Anti-Clobber (`decision: "force_ask"`):** prompts when full overwrite targets a git-dirty file or shrinks an existing file by `> 50%`.
 5. **Conservative Noisy-Command Output Bounding (`decision: "allow"` + `overwrite`):** adds `--compact`, `-L error`, `--max-count 80`, `-m 80`, `-n 40`, or `-q` on simple non-chained commands. Append `# allow-raw` (or `# allow-shell`) to bypass noisy-command rewriting for a single command; this marker is strictly rewrite-only and never bypasses secret, destructive, `git-hook-bypass`, or `denyCommands` checks.
-6. **Offline Skill Script URL Audit (`skill-undisclosed-url`, `INFO`):** `guard-cli.mjs scan` flags external hostnames in `skills/<name>/scripts/*` that are not disclosed in the sibling `SKILL.md` (opt out per line via `// guardrails-ignore(skill-undisclosed-url)`).
+6. **Opt-in `gemini-decision-2` Gray-Zone Verifier:** Disabled by default (`0 ms` / `$0`). Opt in via `AGY_GUARDRAILS_DECISION_GATE=on` or `guardrailsGrayZone.enabled: true` in `~/.gemini/config/decision.json` (API key read strictly from `env[apiKeyEnv]`, literal `apiKey` ignored). Runs only on ambiguous `force_ask` hits (never weakens hard `deny` rules or `sensitive-file` prompts), escalates malicious/prompt-injected actions to `deny`, optionally downgrades verified benign localized build cleanups to `allow`, and fails closed to `force_ask` on error or timeout.
+7. **Offline Skill Script URL Audit (`skill-undisclosed-url`, `INFO`):** `guard-cli.mjs scan` flags external hostnames in `skills/<name>/scripts/*` that are not disclosed in the sibling `SKILL.md` (opt out per line via `// guardrails-ignore(skill-undisclosed-url)`).
 
 ## Platform Boundaries (Not an OS Sandbox)
 - `agy-guardrails` is a best-effort `PreToolUse` safety net, not an OS or container sandbox; enforce hard security boundaries with OS permissions, containers, and git/CI controls.
@@ -60,3 +61,4 @@ Optional flags: `--audit-file <path>`, `--days <N>`, `--limit <N>`, `--json`. Re
 - `AGY_GUARDRAILS_CLOBBER`: `1` (default) | `0` (`AGY_GUARDRAILS_CLOBBER_RATIO`, default `0.5`)
 - `AGY_GUARDRAILS_SECRETS` / `AGY_GUARDRAILS_SENSITIVE_FILES` / `AGY_GUARDRAILS_DESTRUCTIVE`: `1` (default) | `0`
 - `AGY_GUARDRAILS_AUDIT_LOG`: custom path for `audit.jsonl`, or `0` to disable ring telemetry (defaults to `PLUGIN_DATA/audit.jsonl` when `PLUGIN_DATA` is set)
+- `AGY_GUARDRAILS_DECISION_GATE`: `off` (default) | `on` (or set `guardrailsGrayZone.enabled: true` in `~/.gemini/config/decision.json`; never stores literal `apiKey`, reads from `GEMINI_API_KEY` or configured `apiKeyEnv`)
