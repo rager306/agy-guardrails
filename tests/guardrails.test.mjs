@@ -5,9 +5,22 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { getGuardrailsStatus, loadExtraRules, parseCliArgs, scanWorkspace } from "../scripts/guard-cli.mjs";
+import {
+  getGuardrailsStats,
+  getGuardrailsStatus,
+  loadExtraRules,
+  parseCliArgs,
+  scanWorkspace,
+} from "../scripts/guard-cli.mjs";
 import { handlePreToolUse } from "../scripts/guard-hook.mjs";
-import { isSensitiveTargetPath, loadPolicy, rewriteNoisyCommand, scanTextForSecrets } from "../scripts/guard-lib.mjs";
+import {
+  appendAuditEvent,
+  isSensitiveTargetPath,
+  loadPolicy,
+  redactSnippetForAudit,
+  rewriteNoisyCommand,
+  scanTextForSecrets,
+} from "../scripts/guard-lib.mjs";
 
 test("secret leak gate blocks PEM headers and provider tokens while honoring scoped guardrails-ignore", () => {
   const fakeTok = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
@@ -644,4 +657,128 @@ test("v0.3.2 edit_file multi-edit Edits[] scans all replacements for secrets and
     ),
     { decision: "allow" },
   );
+});
+
+test("v0.3.3 secret-redacted audit.jsonl ring telemetry, audit-mode capture, rotation, and guard-cli stats", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-guard-v033-"));
+  try {
+    const geminiHome = path.join(tmp, ".gemini");
+    const cliData = path.join(geminiHome, "antigravity-cli", "plugin_data", "agy-guardrails");
+    const appData = path.join(geminiHome, "antigravity", "plugin_data", "agy-guardrails");
+    const ws = path.join(tmp, "demo-repo");
+    fs.mkdirSync(ws, { recursive: true });
+
+    const fakeTok = ["ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("");
+
+    // 1. Audit mode records wouldDecision:"deny" while still returning decision:"allow" and redacting secrets/paths
+    const auditRes = handlePreToolUse(
+      {
+        workspacePaths: [ws],
+        rootConversationId: "conv1234567890",
+        toolCall: {
+          name: "run_command",
+          args: { CommandLine: `curl -H "Authorization: Bearer ${fakeTok}XYZ" https://api.example.com` },
+        },
+      },
+      { PLUGIN_DATA: cliData, AGY_GUARDRAILS_MODE: "audit" },
+    );
+    assert.deepEqual(auditRes, { decision: "allow" });
+
+    // 2. Enforce mode records destructive escalation + noisy rewrite + safe liveness heartbeat
+    const enforceRes = handlePreToolUse(
+      {
+        workspacePaths: [ws],
+        conversationId: "conv1234567890",
+        toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./dist" } },
+      },
+      { PLUGIN_DATA: cliData, AGY_GUARDRAILS_MODE: "enforce" },
+    );
+    assert.equal(enforceRes.decision, "force_ask");
+
+    const rewriteRes = handlePreToolUse(
+      {
+        workspacePaths: [ws],
+        toolCall: { name: "run_command", args: { CommandLine: "rg pattern src/" } },
+      },
+      { PLUGIN_DATA: cliData, AGY_GUARDRAILS_MODE: "enforce" },
+    );
+    assert.equal(rewriteRes.overwrite?.CommandLine, "rg --max-count 80 pattern src/");
+
+    // App surface safe pass still writes last-seen.json without polluting audit.jsonl
+    assert.deepEqual(
+      handlePreToolUse(
+        { workspacePaths: [ws], toolCall: { name: "read_file", args: { Path: path.join(ws, "README.md") } } },
+        { PLUGIN_DATA: appData, AGY_GUARDRAILS_MODE: "audit" },
+      ),
+      { decision: "allow" },
+    );
+    assert.equal(fs.existsSync(path.join(appData, "last-seen.json")), true);
+    assert.equal(fs.existsSync(path.join(appData, "audit.jsonl")), false);
+
+    // AGY_GUARDRAILS_AUDIT_LOG=0 disables audit writes completely
+    const disabledData = path.join(tmp, "disabled-data");
+    handlePreToolUse(
+      { toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./tmp" } } },
+      { PLUGIN_DATA: disabledData, AGY_GUARDRAILS_AUDIT_LOG: "0" },
+    );
+    assert.equal(fs.existsSync(path.join(disabledData, "audit.jsonl")), false);
+
+    // Raw audit.jsonl must NEVER contain the secret token or full workspace path
+    const rawAudit = fs.readFileSync(path.join(cliData, "audit.jsonl"), "utf8");
+    assert.equal(rawAudit.includes(fakeTok), false, "Secret token must never be written to audit.jsonl");
+    assert.equal(rawAudit.includes(tmp), false, "Full host path must not be written to audit.jsonl");
+
+    // 3. getGuardrailsStats aggregates across surfaces and parses CLI args
+    const stats = getGuardrailsStats({ env: { GEMINI_HOME: geminiHome, HOME: tmp }, homeDir: tmp });
+    assert.equal(stats.totalEvents, 3);
+    assert.equal(stats.byMode.audit, 1);
+    assert.equal(stats.byMode.enforce, 2);
+    assert.equal(stats.byWouldDecision.deny, 1);
+    assert.equal(stats.byWouldDecision.force_ask, 1);
+    assert.equal(stats.byWouldDecision.rewrite, 1);
+    assert.equal(stats.byRule["provider-token"], 1);
+    assert.equal(stats.byRule["rm-rf-danger"], 1);
+    assert.equal(stats.byRule["rewrite:rg_max_count"], 1);
+    assert.ok(stats.lastSeenBySurface.cli);
+    assert.ok(stats.lastSeenBySurface.app);
+
+    // CLI stats invocation with --audit-file --json
+    const cliPath = fileURLToPath(new URL("../scripts/guard-cli.mjs", import.meta.url));
+    const cliRes = spawnSync(
+      process.execPath,
+      [cliPath, "stats", "--audit-file", path.join(cliData, "audit.jsonl"), "--json"],
+      { encoding: "utf8", windowsHide: true },
+    );
+    assert.equal(cliRes.status, 0, cliRes.stderr);
+    const parsedCli = JSON.parse(cliRes.stdout);
+    assert.equal(parsedCli.totalEvents, 3);
+
+    // 4. Bounded ring rotation trims oversized audit.jsonl to keepLines
+    const rotPath = path.join(tmp, "rot", "audit.jsonl");
+    for (let i = 0; i < 40; i += 1) {
+      appendAuditEvent(
+        rotPath,
+        { ts: `2026-12-18T00:00:${String(i).padStart(2, "0")}Z`, ruleId: `r${i}` },
+        {
+          maxBytes: 1200,
+          keepLines: 12,
+        },
+      );
+    }
+    const rotSize = fs.statSync(rotPath).size;
+    const rotLines = fs.readFileSync(rotPath, "utf8").trim().split("\n");
+    assert.ok(rotSize <= 1200, `Expected bounded ring <=1200 bytes, got ${rotSize}`);
+    assert.ok(
+      rotLines.length >= 12 && rotLines.length < 40,
+      `Expected rotated ring (12..39 lines), got ${rotLines.length}`,
+    );
+    assert.match(rotLines[rotLines.length - 1], /"r39"/);
+
+    // Redactor scrubs URL credentials and labeled secrets
+    const scrubbed = redactSnippetForAudit("curl https://alice:SuperSecret99@api.example.com GEMINI_API_KEY=abc123456");
+    assert.equal(scrubbed.includes("SuperSecret99"), false);
+    assert.equal(scrubbed.includes("abc123456"), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

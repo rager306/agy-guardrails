@@ -30,6 +30,13 @@ Optional flags:
 node <plugin-root>/scripts/guard-cli.mjs status --workspace . --json
 ```
 
+### 3. Inspect Runtime Telemetry & Audit Ring (`stats`)
+```bash
+node <plugin-root>/scripts/guard-cli.mjs stats --days 7 --json
+```
+
+Optional flags: `--audit-file <path>`, `--days <N>`, `--limit <N>`, `--json`. Reads bounded, secret-redacted `audit.jsonl` and `last-seen.json` across CLI/App/IDE `plugin_data/agy-guardrails` folders.
+
 ## Runtime `PreToolUse` Protections (Automatic While Plugin Is Enabled)
 1. **Secret & PEM Leak Gate (`decision: "deny"`):** blocks writing PEM headers, provider tokens (`ghp_`, `github_pat_`, `sk-`, `AIza`, `AKIA`, `Bearer`) across `write_file`, single and multi-edit `edit_file({ Edits })` (`agy >= 1.5.22`), `replace_file_content`, `multi_replace_file_content`, or running commands with literal tokens. Synthetic test-only lines may opt out via `// guardrails-ignore(<rule-id>)`.
 2. **Sensitive File Escalation (`decision: "force_ask"`):** prompts before writing `.env` (excluding `.env.example`/`.sample`/`.template`), `id_rsa`/`id_ed25519`, or `.pem`/`.key` files.
@@ -52,3 +59,4 @@ node <plugin-root>/scripts/guard-cli.mjs status --workspace . --json
 - `AGY_GUARDRAILS_REWRITE`: `1` (default) | `0`
 - `AGY_GUARDRAILS_CLOBBER`: `1` (default) | `0` (`AGY_GUARDRAILS_CLOBBER_RATIO`, default `0.5`)
 - `AGY_GUARDRAILS_SECRETS` / `AGY_GUARDRAILS_SENSITIVE_FILES` / `AGY_GUARDRAILS_DESTRUCTIVE`: `1` (default) | `0`
+- `AGY_GUARDRAILS_AUDIT_LOG`: custom path for `audit.jsonl`, or `0` to disable ring telemetry (defaults to `PLUGIN_DATA/audit.jsonl` when `PLUGIN_DATA` is set)

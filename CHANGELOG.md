@@ -2,6 +2,12 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.3.3] - 2026-12-18
+
+### Added
+- **Secret-redacted `PreToolUse` audit ring (`PLUGIN_DATA/audit.jsonl` + `last-seen.json`):** `scripts/guard-hook.mjs` now logs rule triggers (in both `enforce` and `audit` modes) and noisy-command rewrites into a bounded `512 KiB` (`1,500`-line) `0600` JSONL ring under `PLUGIN_DATA` (or `AGY_GUARDRAILS_AUDIT_LOG=<path>`, disable with `0`), plus a 60s-throttled `last-seen.json` liveness marker. Secret hits never record command arguments, file contents, or full host paths.
+- **Telemetry summary CLI (`guard-cli.mjs stats`):** Added `node scripts/guard-cli.mjs stats [--audit-file <path>] [--days <N>] [--limit <N>] [--json]` aggregating events and hook liveness across `antigravity-cli`, `antigravity`, and `antigravity-ide` `plugin_data/agy-guardrails` directories.
+
 ## [0.3.2] - 2026-12-10
 
 ### Fixed

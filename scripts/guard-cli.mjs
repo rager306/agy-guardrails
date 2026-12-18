@@ -17,6 +17,7 @@ import {
   parseIgnoredRules,
   readJsonFileSafe,
   readPluginVersion,
+  resolveDefaultAuditPaths,
   resolveGeminiConfigDir,
   scanTextForSecrets,
   stripBom,
@@ -236,11 +237,96 @@ export function getGuardrailsStatus(wsRoot, opts = {}) {
   };
 }
 
+export function getGuardrailsStats(opts = {}) {
+  const sources = resolveDefaultAuditPaths({
+    env: opts.env ?? process.env,
+    homeDir: opts.homeDir,
+    auditFile: opts.auditFile,
+  });
+  const days = Number.isFinite(opts.days) && opts.days > 0 ? opts.days : 0;
+  const limit = Number.isFinite(opts.limit) && opts.limit >= 0 ? Math.floor(opts.limit) : 10;
+  const cutoffMs = days > 0 ? Date.now() - days * 86_400_000 : 0;
+
+  const events = [];
+  const lastSeenBySurface = {};
+  const auditFiles = [];
+
+  for (const src of sources) {
+    const marker = readJsonFileSafe(src.lastSeenPath);
+    if (marker && typeof marker === "object") {
+      lastSeenBySurface[src.surface] = marker;
+    }
+    if (!fs.existsSync(src.path)) continue;
+    auditFiles.push({ surface: src.surface, path: src.path });
+    let raw = "";
+    try {
+      raw = stripBom(fs.readFileSync(src.path, "utf8"));
+    } catch {
+      continue;
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let ev;
+      try {
+        ev = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!ev || typeof ev !== "object") continue;
+      if (cutoffMs > 0) {
+        const t = Date.parse(String(ev.ts || ""));
+        if (!Number.isFinite(t) || t < cutoffMs) continue;
+      }
+      events.push({ surface: src.surface, ...ev });
+    }
+  }
+
+  events.sort((a, b) => String(a.ts || "").localeCompare(String(b.ts || "")));
+
+  const bySurface = {};
+  const byMode = {};
+  const byDecision = {};
+  const byWouldDecision = {};
+  const byRule = {};
+  const byTool = {};
+  const bump = (map, key) => {
+    const k = String(key || "unknown");
+    map[k] = (map[k] || 0) + 1;
+  };
+  for (const ev of events) {
+    bump(bySurface, ev.surface);
+    bump(byMode, ev.mode);
+    bump(byDecision, ev.decision);
+    bump(byWouldDecision, ev.wouldDecision);
+    bump(byRule, ev.ruleId);
+    bump(byTool, ev.tool);
+  }
+
+  return {
+    pluginVersion: PLUGIN_VERSION,
+    days: days || null,
+    totalEvents: events.length,
+    auditFiles,
+    lastSeenBySurface,
+    bySurface,
+    byMode,
+    byDecision,
+    byWouldDecision,
+    byRule,
+    byTool,
+    recent: limit > 0 ? events.slice(-limit) : [],
+  };
+}
+
 export function parseCliArgs(argv) {
   const opts = {
     cmd: "",
     workspace: process.cwd(),
     extraRulesPath: "",
+    auditFile: "",
+    days: 0,
+    limit: 10,
     json: false,
     strict: false,
     help: false,
@@ -263,6 +349,34 @@ export function parseCliArgs(argv) {
         return opts;
       }
       opts.extraRulesPath = argv[++i];
+    } else if (a === "--audit-file") {
+      if (i + 1 >= argv.length) {
+        opts.error = "Missing value for --audit-file";
+        return opts;
+      }
+      opts.auditFile = argv[++i];
+    } else if (a === "--days") {
+      if (i + 1 >= argv.length) {
+        opts.error = "Missing value for --days";
+        return opts;
+      }
+      const n = Number(argv[++i]);
+      if (!Number.isFinite(n) || n < 0) {
+        opts.error = "Invalid numeric value for --days";
+        return opts;
+      }
+      opts.days = n;
+    } else if (a === "--limit") {
+      if (i + 1 >= argv.length) {
+        opts.error = "Missing value for --limit";
+        return opts;
+      }
+      const n = Number(argv[++i]);
+      if (!Number.isFinite(n) || n < 0) {
+        opts.error = "Invalid numeric value for --limit";
+        return opts;
+      }
+      opts.limit = Math.floor(n);
     } else if (a.startsWith("-")) {
       opts.error = `Unknown option: ${a}`;
       return opts;
@@ -274,7 +388,7 @@ export function parseCliArgs(argv) {
     }
   }
   if (!opts.cmd) opts.cmd = "scan";
-  if (!opts.help && !["scan", "status"].includes(opts.cmd)) {
+  if (!opts.help && !["scan", "status", "stats"].includes(opts.cmd)) {
     opts.error = `Unknown command: ${opts.cmd}`;
   }
   return opts;
@@ -285,7 +399,7 @@ export function runCli(argv = process.argv.slice(2)) {
   const opts = parseCliArgs(argv);
   if (opts.help) {
     process.stdout.write(
-      "Usage: node scripts/guard-cli.mjs <scan|status> [--workspace <dir>] [--extra-rules <file.json>] [--json] [--strict]\n",
+      "Usage: node scripts/guard-cli.mjs <scan|status|stats> [--workspace <dir>] [--extra-rules <file.json>] [--audit-file <path>] [--days <N>] [--limit <N>] [--json] [--strict]\n",
     );
     return 0;
   }
@@ -303,6 +417,29 @@ export function runCli(argv = process.argv.slice(2)) {
         `AGY Guardrails (agy-guardrails@${st.pluginVersion}) — mode: ${st.policy.mode}, passDecision: ${st.policy.passDecision}, rewrite: ${st.policy.rewriteNoisyCommands}\n`,
       );
       for (const w of st.warnings) process.stdout.write(`[WARN] ${w}\n`);
+    }
+    return 0;
+  }
+
+  if (opts.cmd === "stats") {
+    const st = getGuardrailsStats({ auditFile: opts.auditFile, days: opts.days, limit: opts.limit });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(st, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `AGY Guardrails Stats (agy-guardrails@${st.pluginVersion}) — events: ${st.totalEvents}, files: ${st.auditFiles.length}, surfaces active: ${Object.keys(st.lastSeenBySurface).join(", ") || "none"}\n`,
+      );
+      const topRules = Object.entries(st.byRule)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 8);
+      if (topRules.length > 0) {
+        process.stdout.write(`Rules: ${topRules.map(([k, v]) => `${k}=${v}`).join(", ")}\n`);
+      }
+      for (const ev of st.recent) {
+        process.stdout.write(
+          `[${ev.ts}] (${ev.surface}/${ev.mode}) ${ev.tool} -> ${ev.decision} (would:${ev.wouldDecision}) ${ev.ruleId} ${ev.target}\n`,
+        );
+      }
     }
     return 0;
   }

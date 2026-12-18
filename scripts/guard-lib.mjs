@@ -293,12 +293,142 @@ export function isWslUncPath(cwd) {
   return norm.startsWith("\\\\wsl$\\") || norm.startsWith("\\\\wsl.localhost\\");
 }
 
-export function resolveGeminiConfigDir(opts = {}) {
+export function resolveGeminiRootDir(opts = {}) {
   const env = opts.env ?? process.env;
   const home = opts.homeDir ?? (env.HOME || env.USERPROFILE || os.homedir());
   const override = (env.GEMINI_HOME || "").trim();
-  const root = override ? path.resolve(override) : path.join(home, ".gemini");
-  return path.join(root, "config");
+  return override ? path.resolve(override) : path.join(home, ".gemini");
+}
+
+export function resolveGeminiConfigDir(opts = {}) {
+  return path.join(resolveGeminiRootDir(opts), "config");
+}
+
+export const DEFAULT_AUDIT_MAX_BYTES = 512 * 1024;
+export const DEFAULT_AUDIT_KEEP_LINES = 1_500;
+export const DEFAULT_LAST_SEEN_INTERVAL_MS = 60_000;
+
+export function resolveAuditLogPath(env = process.env) {
+  const raw = String(env?.AGY_GUARDRAILS_AUDIT_LOG ?? "").trim();
+  if (raw) {
+    const low = raw.toLowerCase();
+    if (["0", "false", "no", "off"].includes(low)) return "";
+    if (!["1", "true", "yes", "on"].includes(low)) return path.resolve(raw);
+  }
+  const pluginData = String(env?.PLUGIN_DATA ?? "").trim();
+  if (pluginData) return path.join(pluginData, "audit.jsonl");
+  return "";
+}
+
+export function resolveDefaultAuditPaths(opts = {}) {
+  if (opts.auditFile) {
+    const resolved = path.resolve(opts.auditFile);
+    return [{ surface: "custom", path: resolved, lastSeenPath: path.join(path.dirname(resolved), "last-seen.json") }];
+  }
+  const env = opts.env ?? process.env;
+  const geminiRoot = resolveGeminiRootDir({ env, homeDir: opts.homeDir });
+  const candidates = [];
+  const seen = new Set();
+  const push = (surface, filePath) => {
+    if (!filePath) return;
+    const abs = path.resolve(filePath);
+    const key = process.platform === "win32" ? abs.toLowerCase() : abs;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ surface, path: abs, lastSeenPath: path.join(path.dirname(abs), "last-seen.json") });
+  };
+
+  push("cli", path.join(geminiRoot, "antigravity-cli", "plugin_data", "agy-guardrails", "audit.jsonl"));
+  push("app", path.join(geminiRoot, "antigravity", "plugin_data", "agy-guardrails", "audit.jsonl"));
+  push("ide", path.join(geminiRoot, "antigravity-ide", "plugin_data", "agy-guardrails", "audit.jsonl"));
+  const envPath = resolveAuditLogPath(env);
+  if (envPath) push("env", envPath);
+  return candidates;
+}
+
+export function redactSnippetForAudit(text, maxChars = 72) {
+  let out = String(text ?? "");
+  out = out.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+    "[REDACTED_PEM]",
+  );
+  out = out.replace(
+    /\b(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-|live-|test-)?|sk_(?:live|test)_|AIza|AKIA|ASIA|xox[baprs]-|tvly-|jina_)[A-Za-z0-9_-]{8,}\b/g,
+    "[REDACTED]",
+  );
+  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]{12,}=*/gi, "$1 [REDACTED]");
+  out = out.replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[REDACTED]@");
+  out = out.replace(
+    /\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD))\s*([:=])\s*["']?([^\s"',;]+)["']?/gi,
+    "$1$2[REDACTED]",
+  );
+  out = out.replace(/\s+/g, " ").trim();
+  if (out.length <= maxChars) return out;
+  return `${out.slice(0, Math.max(8, maxChars - 3))}...`;
+}
+
+export function appendAuditEvent(auditPath, event, opts = {}) {
+  if (!auditPath || !event || typeof event !== "object") return false;
+  const maxBytes = Number.isFinite(opts.maxBytes) ? Math.max(1024, opts.maxBytes) : DEFAULT_AUDIT_MAX_BYTES;
+  const keepLines = Number.isFinite(opts.keepLines)
+    ? Math.max(10, Math.floor(opts.keepLines))
+    : DEFAULT_AUDIT_KEEP_LINES;
+  try {
+    const dir = path.dirname(auditPath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.appendFileSync(auditPath, `${JSON.stringify(event)}\n`, { encoding: "utf8", mode: 0o600 });
+    const st = fs.statSync(auditPath);
+    if (st.size > maxBytes) {
+      const lines = stripBom(fs.readFileSync(auditPath, "utf8"))
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0);
+      const trimmed = lines.slice(-keepLines);
+      const nonce = Math.random().toString(16).slice(2, 10);
+      const tmpPath = `${auditPath}.${process.pid}.${Date.now()}.${nonce}.tmp`;
+      fs.writeFileSync(tmpPath, `${trimmed.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+      try {
+        fs.renameSync(tmpPath, auditPath);
+      } catch {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {}
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function touchLastSeen(auditPath, meta, opts = {}) {
+  if (!auditPath) return false;
+  const minIntervalMs = Number.isFinite(opts.minIntervalMs)
+    ? Math.max(0, opts.minIntervalMs)
+    : DEFAULT_LAST_SEEN_INTERVAL_MS;
+  const nowMs = typeof opts.nowMs === "function" ? opts.nowMs() : Date.now();
+  const dir = path.dirname(auditPath);
+  const markerPath = path.join(dir, "last-seen.json");
+  try {
+    if (minIntervalMs > 0 && fs.existsSync(markerPath)) {
+      const st = fs.statSync(markerPath);
+      if (nowMs - st.mtimeMs < minIntervalMs) return false;
+    }
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const nonce = Math.random().toString(16).slice(2, 10);
+    const tmpPath = `${markerPath}.${process.pid}.${nowMs}.${nonce}.tmp`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(meta)}\n`, { encoding: "utf8", mode: 0o600 });
+    try {
+      fs.renameSync(tmpPath, markerPath);
+    } catch {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {}
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function isLikelyBinaryFile(filePath) {
