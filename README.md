@@ -35,7 +35,7 @@ agy plugin install https://github.com/rager306/agy-guardrails
 | `AGY_GUARDRAILS_SENSITIVE_FILES` | `1` | Set to `0` to disable sensitive filename escalation |
 | `AGY_GUARDRAILS_DESTRUCTIVE` | `1` | Set to `0` to disable destructive command escalation |
 | `AGY_GUARDRAILS_AUDIT_LOG` | `PLUGIN_DATA/audit.jsonl` | Custom audit JSONL path, or `0` to disable `audit.jsonl` ring telemetry |
-| `AGY_GUARDRAILS_DECISION_GATE` | `off` | Set to `on` (or `guardrailsGrayZone.enabled: true` in `~/.gemini/config/decision.json`) for opt-in `gemini-decision-2` gray-zone `force_ask` verification (reads API key exclusively from `GEMINI_API_KEY` / configured `apiKeyEnv`) |
+| `AGY_GUARDRAILS_DECISION_GATE` | `off` | Set to `on` (or `guardrailsGrayZone.enabled: true` in `~/.gemini/config/decision.json`) for opt-in `gemini-decision-2` gray-zone `force_ask` verification (reads API key from `GEMINI_API_KEY` / `apiKeyEnv`, with optional user-global `"apiKeyEnvFile"` fallback) |
 
 ## Development & Verification
 

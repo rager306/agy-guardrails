@@ -2,6 +2,11 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.4.1] - 2026-12-18
+
+### Added
+- **Optional `apiKeyEnvFile` fallback in shared `decision.json` (`scripts/guard-lib.mjs`):** `loadSharedDecisionConfig()` now supports an optional user-global `"apiKeyEnvFile"` path (absolute or `~/...`, rejecting relative paths, safe no-eval `.env`/`export KEY=...` parser) when `env[apiKeyEnv]` is unset in long-lived Herdr or IDE daemons; explicit process environment variables always take precedence and literal `apiKey` fields remain ignored.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

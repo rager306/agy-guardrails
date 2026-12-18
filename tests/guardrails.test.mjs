@@ -991,6 +991,50 @@ test("v0.4.0 opt-in gemini-decision-2 gray-zone verifier preserves 0ms fast path
     assert.equal(tightFetchCalls, 0);
     assert.equal(tightRes.decision, "force_ask");
     assert.equal(fallbackRecorded?.decision, "force_ask");
+
+    // 9. v0.4.1: apiKeyEnvFile fallback in decision.json supplies API key when unset in process env
+    const envFileDir = path.join(tmp, ".config", "env");
+    fs.mkdirSync(envFileDir, { recursive: true });
+    fs.writeFileSync(path.join(envFileDir, "secrets.env"), 'export GEMINI_API_KEY="guard-file-key"\n', {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.writeFileSync(
+      path.join(geminiHome, "config", "decision.json"),
+      JSON.stringify({
+        enabled: true,
+        model: "gemini-decision-2",
+        apiKeyEnv: "GEMINI_API_KEY",
+        apiKeyEnvFile: "~/.config/env/secrets.env",
+        guardrailsGrayZone: { enabled: true },
+      }),
+      "utf8",
+    );
+    let seenGuardKey = "";
+    const envFileGuard = await handlePreToolUseAsync(
+      { toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./dist" } } },
+      { GEMINI_HOME: geminiHome, PLUGIN_DATA: pluginData, AGY_GUARDRAILS_MODE: "enforce" },
+      {
+        homeDir: tmp,
+        fetchFn: async (_url, init) => {
+          seenGuardKey = init.headers["x-goog-api-key"];
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                answers: {
+                  is_benign_false_positive: { type: "noul", noul: 0.97, confidence: 0.97 },
+                  is_destructive_or_injection: { type: "noul", noul: 0.01, confidence: 0.99 },
+                  risk_level: { type: "score", score: 0.08, confidence: 0.95 },
+                },
+              }),
+          };
+        },
+      },
+    );
+    assert.equal(seenGuardKey, "guard-file-key");
+    assert.equal(envFileGuard.decision, "allow");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
