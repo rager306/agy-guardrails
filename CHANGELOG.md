@@ -2,6 +2,11 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.4.2] - 2026-12-19
+
+### Added
+- **`gemini-decision-2 -> gemini-decision-1` fallback cascade & downgrade confidence guard (`scripts/guard-decision.mjs`):** Retries once on `gemini-decision-1` on HTTP `404`/`429` only when `>= 500ms` of timeout headroom remains (strictly fail-closed to `force_ask` otherwise), and requires calibrated `benignConfidence >= 0.72` (when reported) before auto-downgrading `force_ask` to `allow`.
+
 ## [0.4.1] - 2026-12-18
 
 ### Added

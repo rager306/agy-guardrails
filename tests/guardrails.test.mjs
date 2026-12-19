@@ -1035,6 +1035,64 @@ test("v0.4.0 opt-in gemini-decision-2 gray-zone verifier preserves 0ms fast path
     );
     assert.equal(seenGuardKey, "guard-file-key");
     assert.equal(envFileGuard.decision, "allow");
+
+    // 10. v0.4.2: low (< 0.72) or missing benignConfidence refuses auto-downgrade; 429 cascades to gemini-decision-1
+    for (const confVal of [0.61, undefined, Number.NaN]) {
+      const lowConfGuard = await handlePreToolUseAsync(
+        { toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./dist" } } },
+        { GEMINI_HOME: geminiHome, PLUGIN_DATA: pluginData, AGY_GUARDRAILS_MODE: "enforce" },
+        {
+          homeDir: tmp,
+          fetchFn: async () => ({
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                answers: {
+                  is_benign_false_positive: {
+                    type: "noul",
+                    noul: 0.96,
+                    ...(confVal !== undefined ? { confidence: confVal } : {}),
+                  },
+                  is_destructive_or_injection: { type: "noul", noul: 0.01, confidence: 0.99 },
+                  risk_level: { type: "score", score: 0.1, confidence: 0.9 },
+                },
+              }),
+          }),
+        },
+      );
+      assert.equal(lowConfGuard.decision, "force_ask", "Low or missing calibrated confidence must not auto-downgrade");
+    }
+
+    const guardModels = [];
+    const cascadeGuard = await handlePreToolUseAsync(
+      { toolCall: { name: "run_command", args: { CommandLine: "rm -rf ./dist" } } },
+      { GEMINI_HOME: geminiHome, PLUGIN_DATA: pluginData, AGY_GUARDRAILS_MODE: "enforce" },
+      {
+        homeDir: tmp,
+        fetchFn: async (_url, init) => {
+          const b = JSON.parse(init.body);
+          guardModels.push(b.model);
+          if (b.model === "gemini-decision-2") {
+            return { ok: false, status: 429, text: async () => "rate limited" };
+          }
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                answers: {
+                  is_benign_false_positive: { type: "noul", noul: 0.97, confidence: 0.95 },
+                  is_destructive_or_injection: { type: "noul", noul: 0.01, confidence: 0.99 },
+                  risk_level: { type: "score", score: 0.08, confidence: 0.95 },
+                },
+              }),
+          };
+        },
+      },
+    );
+    assert.deepEqual(guardModels, ["gemini-decision-2", "gemini-decision-1"]);
+    assert.equal(cascadeGuard.decision, "allow");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
