@@ -33,6 +33,12 @@ test("secret leak gate blocks PEM headers and provider tokens while honoring sco
   assert.equal(scanTextForSecrets(`const tok = "${fakeTok}"; // guardrails-ignore(other-rule)`).length, 1);
   assert.equal(scanTextForSecrets(pemHdr).length, 1);
 
+  // Hyphenated kebab-case slugs containing `-sk-...` must NOT false-positive, while standalone `sk-...` still triggers
+  const benignSlug = ["my", "sk", "feature-branch-name-long-identifier"].join("-");
+  const realSkTok = ["sk", "proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123"].join("-");
+  assert.equal(scanTextForSecrets(`slug: "${benignSlug}"`).length, 0);
+  assert.equal(scanTextForSecrets(`api_key = "${realSkTok}"`).length, 1);
+
   const deniedWrite = handlePreToolUse(
     { toolCall: { name: "write_file", args: { Path: "a.js", Content: `const k = "${fakeTok}";` } } },
     {},

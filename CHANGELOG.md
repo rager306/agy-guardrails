@@ -2,6 +2,14 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.4.3] - 2026-12-20
+
+### Fixed
+- **Hyphenated kebab-slug `provider-token` false positives (`scripts/guard-policy.mjs`):** Tightened the `provider-token` prefix anchor from `\b` to `(?<![A-Za-z0-9_-])` so kebab-case identifiers containing `-sk-...` do not falsely trigger secret blocks while standalone provider tokens still deny.
+
+### Changed
+- **Modular decomposition of `scripts/guard-lib.mjs`:** Split the 1,211-line shared library into three zero-dependency ESM modules (`scripts/guard-runtime.mjs`, `scripts/guard-policy.mjs`, `scripts/guard-shell.mjs`) while preserving 100% of the 39 re-exported symbols on `scripts/guard-lib.mjs`.
+
 ## [0.4.2] - 2026-12-19
 
 ### Added
