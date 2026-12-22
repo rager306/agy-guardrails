@@ -467,6 +467,13 @@ function countNonEmptyLines(text) {
   return text.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
 }
 
+function isTrackedGitDirtyOutput(stdout) {
+  const lines = String(stdout || "")
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0);
+  return lines.some((l) => !l.startsWith("?? "));
+}
+
 function isFileGitDirty(abs) {
   try {
     const res = spawnSync("git", ["-C", path.dirname(abs), "status", "--porcelain", "--", path.basename(abs)], {
@@ -474,7 +481,7 @@ function isFileGitDirty(abs) {
       timeout: 600,
       windowsHide: true,
     });
-    return res.status === 0 && String(res.stdout || "").trim().length > 0;
+    return res.status === 0 && isTrackedGitDirtyOutput(res.stdout);
   } catch {
     return false;
   }

@@ -3,7 +3,9 @@
  * matching, and conservative noisy-command rewriting for `agy-guardrails`.
  */
 
+import path from "node:path";
 import { DESTRUCTIVE_COMMAND_RULES, parseIgnoredRules } from "./guard-policy.mjs";
+import { canonicalizePath } from "./guard-runtime.mjs";
 
 const PASSIVE_HEREDOC_CMD_RE = /^(?:(?:command|builtin|env)\s+)?(?:(?:\.\/|\/(?:[\w.+-]+\/)*)?(?:cat|tee))(?=\s|[<>])/;
 const HEREDOC_OP_RE = /^<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))/;
@@ -181,6 +183,58 @@ function selectRuleTargetText(ruleId, active, unquoted) {
   return unquoted;
 }
 
+const SAFE_RM_FLAGS = new Set([
+  "-r",
+  "-f",
+  "-rf",
+  "-fr",
+  "-v",
+  "-rv",
+  "-fv",
+  "-rfv",
+  "-frv",
+  "--recursive",
+  "--force",
+  "--verbose",
+]);
+const SAFE_TMP_SUBPATH_RE = /^\/tmp\/[A-Za-z0-9._-]{3,}(?:\/[A-Za-z0-9._-]+)*\/?$/;
+const UNSAFE_RM_CHARS_RE = /['"*?~]/;
+
+function isSimpleSafeRmText(raw) {
+  if (!raw || COMPLEX_SHELL_RE.test(raw)) return false;
+  return !UNSAFE_RM_CHARS_RE.test(raw);
+}
+
+function staysInsideCanonicalTmp(tok) {
+  const tmpRoot = canonicalizePath("/tmp");
+  const resolved = canonicalizePath(tok);
+  return resolved.startsWith(`${tmpRoot}${path.sep}`);
+}
+
+function isSafeTmpPath(tok) {
+  if (!SAFE_TMP_SUBPATH_RE.test(tok)) return false;
+  if (tok.split("/").includes("..")) return false;
+  return staysInsideCanonicalTmp(tok);
+}
+
+function isValidRmArg(tok) {
+  return tok.startsWith("-") ? SAFE_RM_FLAGS.has(tok) : isSafeTmpPath(tok);
+}
+
+export function isSafeScratchRmCommand(cmd) {
+  const raw = String(cmd || "").trim();
+  if (!isSimpleSafeRmText(raw)) return false;
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  if (tokens.length < 3 || tokens[0] !== "rm") return false;
+  const args = tokens.slice(1);
+  return args.every(isValidRmArg) && args.some((t) => !t.startsWith("-"));
+}
+
+function shouldSkipDestructiveRule(rule, ignored, active) {
+  if (isRuleSuppressed(ignored, rule.id.toLowerCase())) return true;
+  return rule.id === "rm-rf-danger" && isSafeScratchRmCommand(active);
+}
+
 export function matchDestructiveCommand(cmd) {
   const raw = String(cmd || "").trim();
   if (!raw) return null;
@@ -189,7 +243,7 @@ export function matchDestructiveCommand(cmd) {
   const active = stripPassiveHeredocs(raw);
   const unquoted = stripQuotedSegments(active);
   for (const rule of DESTRUCTIVE_COMMAND_RULES) {
-    if (isRuleSuppressed(ignored, rule.id.toLowerCase())) continue;
+    if (shouldSkipDestructiveRule(rule, ignored, active)) continue;
     if (rule.regex.test(selectRuleTargetText(rule.id, active, unquoted))) return rule;
   }
   return null;

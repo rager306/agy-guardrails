@@ -2,6 +2,12 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.5.0] - 2026-12-22
+
+### Changed
+- **Eliminated untracked-file `dirty-file-overwrite` false positives (`scripts/guard-policy.mjs`):** `isFileGitDirty()` now checks tracked modified git entries (` M`, `M `, `MM`, etc.) and skips untracked `??` new files so agents rewriting newly created working files are not spammed with `force_ask`, while `large-shrink-overwrite` (`>50%`), `large-file-full-overwrite` (`>=500` lines), and tracked-file `dirty-file-overwrite` remain strictly enforced.
+- **Scoped `/tmp/<subpath>` scratch carve-out for `rm-rf-danger` (`scripts/guard-shell.mjs`):** Added `isSafeScratchRmCommand()` allowing simple single-command `rm -rf /tmp/<safe-subpath>` cleanup (strictly no shell operators, no wildcards, no `..`, no bare `/tmp`) without interrupting autonomous waves, while keeping strict `force_ask` on workspace, home, chained, wildcard, or traversal deletions.
+
 ## [0.4.3] - 2026-12-20
 
 ### Fixed
