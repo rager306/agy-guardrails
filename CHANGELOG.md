@@ -2,6 +2,15 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.6.0] - 2026-12-25
+
+### Added
+- **Opt-in `.agents/.stage` holdout write-lock (`scripts/guard-policy.mjs`, `scripts/guard-hook.mjs`):** Supports `.agents/.stage` (JSON `{ "stage", "lockedPaths" }` or plain stage name paired with `stageLockedPaths` in `.agents/guardrails.json`) to block writes/edits to holdout test or spec paths (`stage-locked-path`, `decision: "deny"`) during GREEN implementation waves (`0 ms` when `.agents/.stage` is absent).
+
+### Changed
+- **Tighter `rg` multi-file & wide-line spill bounding (`scripts/guard-shell.mjs`):** Rewrites bare `rg` commands with `--max-count 20 --max-columns 240 --max-columns-preview` (skipping when `-M` / `--max-columns` is already supplied) so broad searches and minified single-line matches no longer trigger `>10 KiB` spills.
+- **Antigravity `1.6.4` platform notes (`skills/guardrails/SKILL.md`, `README.md`):** Documented upstream `#2739` (`/swarm` workers skip plugin `hooks.json`) and `#2758` (non-admin hook fail-open on crash/timeout).
+
 ## [0.5.0] - 2026-12-22
 
 ### Changed

@@ -307,6 +307,45 @@ function pickProfileRaw(env, repoCfg) {
   return env.AGY_GUARDRAILS_PROFILE || repoCfg?.profile;
 }
 
+function readStageFileRaw(wsRoot) {
+  if (!wsRoot || isWslOnWindows(wsRoot)) return "";
+  const stagePath = path.join(wsRoot, ".agents", ".stage");
+  if (!fs.existsSync(stagePath)) return "";
+  try {
+    const st = fs.statSync(stagePath);
+    if (!st.isFile() || st.size === 0) return "";
+    if (st.size > 16 * 1024) return "";
+    return stripBom(fs.readFileSync(stagePath, "utf8")).trim();
+  } catch {
+    return "";
+  }
+}
+
+function parseStageSpec(raw) {
+  if (!raw) return null;
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw);
+      const stage = String(parsed?.stage || "")
+        .trim()
+        .toLowerCase();
+      return stage ? { stage, lockedPaths: filterNonEmptyStrings(parsed.lockedPaths) } : null;
+    } catch {
+      return null;
+    }
+  }
+  const firstLine = raw.split(/\r?\n/)[0].trim().toLowerCase();
+  return firstLine ? { stage: firstLine, lockedPaths: [] } : null;
+}
+
+export function loadStageLock(wsRoot, repoCfg = null) {
+  const spec = parseStageSpec(readStageFileRaw(wsRoot));
+  if (!spec) return null;
+  const fromCfg = filterNonEmptyStrings(repoCfg?.stageLockedPaths?.[spec.stage]);
+  const lockedPaths = [...new Set([...spec.lockedPaths, ...fromCfg])];
+  return lockedPaths.length > 0 ? { stage: spec.stage, lockedPaths } : null;
+}
+
 export function loadPolicy(wsRoot = "", env = process.env) {
   const repoCfg = loadRepoGuardrailsConfig(wsRoot);
   const mode = resolveEnumValue(pickModeRaw(env, repoCfg), VALID_MODES, DEFAULT_POLICY.mode);
@@ -320,6 +359,7 @@ export function loadPolicy(wsRoot = "", env = process.env) {
     disabledRules: collectDisabledRules(repoCfg, env),
     denyCommands: filterNonEmptyStrings(repoCfg?.denyCommands),
     denyPaths: filterNonEmptyStrings(repoCfg?.denyPaths),
+    stageLock: loadStageLock(wsRoot, repoCfg),
     sensitiveFilePatterns: resolveSensitivePatterns(repoCfg),
   };
 }

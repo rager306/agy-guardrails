@@ -310,8 +310,8 @@ const NOISY_REWRITE_RULES = [
   {
     re: /^rg\s+(.+)$/,
     skipOpts:
-      /(?:^|\s)(?:-[A-Za-z]*[mcl][A-Za-z0-9]*|--max-count|--count|--count-matches|--files-with-matches|--files|--stats|--version|-V|--help|-h)(?:\s|=|$)/,
-    build: (_cmd, rest) => `rg --max-count 80 ${rest}`,
+      /(?:^|\s)(?:-[A-Za-z]*[mclM][A-Za-z0-9]*|--max-count|--max-columns|--count|--count-matches|--files-with-matches|--files|--stats|--version|-V|--help|-h)(?:\s|=|$)/,
+    build: (_cmd, rest) => `rg --max-count 20 --max-columns 240 --max-columns-preview ${rest}`,
     reason: "rg_max_count",
   },
   {

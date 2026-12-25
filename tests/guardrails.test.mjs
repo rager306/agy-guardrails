@@ -87,7 +87,10 @@ test("sensitive files and destructive commands escalate to force_ask while safe 
 
   // Conservative noisy-command overwrite
   assert.equal(rewriteNoisyCommand("gh run watch 123")?.command, "gh run watch 123 --compact");
-  assert.equal(rewriteNoisyCommand("rg foo src/")?.command, "rg --max-count 80 foo src/");
+  assert.equal(
+    rewriteNoisyCommand("rg foo src/")?.command,
+    "rg --max-count 20 --max-columns 240 --max-columns-preview foo src/",
+  );
   assert.equal(rewriteNoisyCommand("rg -c foo src/"), null);
   assert.equal(rewriteNoisyCommand("rg foo src/ | head -n 20"), null);
 
@@ -710,7 +713,10 @@ test("v0.3.3 secret-redacted audit.jsonl ring telemetry, audit-mode capture, rot
       },
       { PLUGIN_DATA: cliData, AGY_GUARDRAILS_MODE: "enforce" },
     );
-    assert.equal(rewriteRes.overwrite?.CommandLine, "rg --max-count 80 pattern src/");
+    assert.equal(
+      rewriteRes.overwrite?.CommandLine,
+      "rg --max-count 20 --max-columns 240 --max-columns-preview pattern src/",
+    );
 
     // App surface safe pass still writes last-seen.json without polluting audit.jsonl
     assert.deepEqual(

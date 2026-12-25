@@ -106,6 +106,30 @@ function recordAudit(
   touchLastSeen(auditPath, { ts, v: PLUGIN_VERSION, mode: policy.mode, profile: policy.profile, tool });
 }
 
+function matchesActivePathList(patterns, ruleId, targetAbs, ctx) {
+  if (!Array.isArray(patterns) || patterns.length === 0) return false;
+  if (ctx.isRuleDisabled(ruleId)) return false;
+  return isSensitiveTargetPath(targetAbs, patterns, ctx.wsRoot);
+}
+
+function matchBlockedWritePath(ctx, targetAbs, targetBase) {
+  if (!targetAbs) return null;
+  if (matchesActivePathList(ctx.policy.denyPaths, "deny-path", targetAbs, ctx)) {
+    return {
+      ruleId: "deny-path",
+      reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked write to denied path (${targetBase}) per .agents/guardrails.json denyPaths.`,
+    };
+  }
+  const lock = ctx.policy.stageLock;
+  if (matchesActivePathList(lock?.lockedPaths, "stage-locked-path", targetAbs, ctx)) {
+    return {
+      ruleId: "stage-locked-path",
+      reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked write to holdout/locked path (${targetBase}) during stage "${lock.stage}" (.agents/.stage).`,
+    };
+  }
+  return null;
+}
+
 function evaluateDeterministicPreToolUse(payload, env = process.env) {
   const wsRoot = resolveWorkspace(payload);
   const policy = loadPolicy(wsRoot, env);
@@ -154,14 +178,10 @@ function evaluateDeterministicPreToolUse(payload, env = process.env) {
     const targetBase = targetAbs ? path.basename(targetAbs) : "";
     const content = collectWriteText(toolName, args);
 
-    if (policy.denyPaths.length > 0 && targetAbs && isSensitiveTargetPath(targetAbs, policy.denyPaths, wsRoot)) {
-      const response = enforce
-        ? {
-            decision: "deny",
-            reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked write to denied path (${targetBase}) per .agents/guardrails.json denyPaths.`,
-          }
-        : pass;
-      return makeResult(response, "deny", "deny-path", targetBase);
+    const blockedPath = matchBlockedWritePath({ policy, wsRoot, isRuleDisabled }, targetAbs, targetBase);
+    if (blockedPath) {
+      const response = enforce ? { decision: "deny", reason: blockedPath.reason } : pass;
+      return makeResult(response, "deny", blockedPath.ruleId, targetBase);
     }
 
     if (policy.blockSecrets && content) {
