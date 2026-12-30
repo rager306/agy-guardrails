@@ -224,16 +224,18 @@ export function getGuardrailsStatus(wsRoot, opts = {}) {
   const globalHooks = readJsonFileSafe(globalHooksPath);
   const overlappingCommandGuard = Boolean(globalHooks?.["workflow-hygiene-command-guard"]);
 
+  const warnings = [...(policy.policyWarnings || [])];
+  if (overlappingCommandGuard) {
+    warnings.push(
+      "Global `workflow-hygiene-command-guard` is installed in hooks.json; disable one noisy-command rewriter (`AGY_GUARDRAILS_REWRITE=0` or uninstall `workflow-hygiene-command-guard`) to avoid duplicate PreToolUse rewrites.",
+    );
+  }
   return {
     pluginVersion: PLUGIN_VERSION,
     workspace: absRoot,
     policy,
     overlappingCommandGuard,
-    warnings: overlappingCommandGuard
-      ? [
-          "Global `workflow-hygiene-command-guard` is installed in hooks.json; disable one noisy-command rewriter (`AGY_GUARDRAILS_REWRITE=0` or uninstall `workflow-hygiene-command-guard`) to avoid duplicate PreToolUse rewrites.",
-        ]
-      : [],
+    warnings,
   };
 }
 
