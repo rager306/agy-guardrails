@@ -2,6 +2,13 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.6.1] - 2026-12-30
+
+### Fixed
+- **Policy regex/enum validation warnings (`scripts/guard-policy.mjs`, `scripts/guard-cli.mjs`):** Validated `denyCommands`, `denyPaths`, `sensitiveFilePatterns`, `mode`, and `profile` on load and surfaced `policyWarnings` via `getGuardrailsStatus`.
+- **Audit target width, Decision 2 telemetry, and locked rotation (`scripts/guard-hook.mjs`, `scripts/guard-runtime.mjs`, `scripts/guard-decision.mjs`):** Widened redacted `audit.jsonl` command snippets from `72` to `240` chars, persisted `decisionGate.fallbackFrom` and `error`, guarded `trimAuditFileIfOversized` with an `O_EXCL` `.audit-trim.lock`, and honored shared `decision.json` `timeoutMs`.
+- **Biome VCS ignore (`biome.json`):** Enabled `vcs.useIgnoreFile: true` and `!!**/.repowise`.
+
 ## [0.6.0] - 2026-12-25
 
 ### Added

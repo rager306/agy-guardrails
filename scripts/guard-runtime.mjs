@@ -472,12 +472,40 @@ function writeAtomicSecureFile(targetPath, content, nowMs) {
   }
 }
 
+function acquireAuditTrimLock(lockPath) {
+  try {
+    const fd = fs.openSync(lockPath, "wx", 0o600);
+    fs.closeSync(fd);
+    return true;
+  } catch (err) {
+    if (err?.code !== "EEXIST") return false;
+    try {
+      if (Date.now() - fs.statSync(lockPath).mtimeMs <= 15_000) return false;
+      fs.unlinkSync(lockPath);
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.closeSync(fd);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
 function trimAuditFileIfOversized(auditPath, maxBytes, keepLines) {
   if (fs.statSync(auditPath).size <= maxBytes) return;
-  const lines = stripBom(fs.readFileSync(auditPath, "utf8"))
-    .split(/\r?\n/)
-    .filter((l) => l.trim().length > 0);
-  writeAtomicSecureFile(auditPath, `${lines.slice(-keepLines).join("\n")}\n`, Date.now());
+  const lockPath = `${auditPath}.trim.lock`;
+  if (!acquireAuditTrimLock(lockPath)) return;
+  try {
+    if (fs.statSync(auditPath).size <= maxBytes) return;
+    const lines = stripBom(fs.readFileSync(auditPath, "utf8"))
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    writeAtomicSecureFile(auditPath, `${lines.slice(-keepLines).join("\n")}\n`, Date.now());
+  } finally {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {}
+  }
 }
 
 function resolveAuditRotationOpts(opts) {

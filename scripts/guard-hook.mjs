@@ -278,7 +278,7 @@ function evaluateDeterministicPreToolUse(payload, env = process.env) {
               reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked command matching .agents/guardrails.json denyCommands (${deniedPat}).`,
             }
           : pass;
-        return makeResult(response, "deny", "deny-command", redactSnippetForAudit(cmd, 72));
+        return makeResult(response, "deny", "deny-command", redactSnippetForAudit(cmd, 240));
       }
     }
 
@@ -308,7 +308,7 @@ function evaluateDeterministicPreToolUse(payload, env = process.env) {
               reason: `[agy-guardrails@${PLUGIN_VERSION}] Blocked ${bypass.id}: ${bypass.message}. Fix the failing hook check instead of skipping hooks.`,
             }
           : pass;
-        return makeResult(response, bypassDecision, bypass.id, redactSnippetForAudit(cmd, 72));
+        return makeResult(response, bypassDecision, bypass.id, redactSnippetForAudit(cmd, 240));
       }
     }
 
@@ -321,12 +321,12 @@ function evaluateDeterministicPreToolUse(payload, env = process.env) {
           response,
           "force_ask",
           danger.id,
-          redactSnippetForAudit(cmd, 72),
+          redactSnippetForAudit(cmd, 240),
           enforce ? "force_ask" : policy.passDecision,
           {
             tool: toolName,
             ruleId: danger.id,
-            target: redactSnippetForAudit(cmd, 72),
+            target: redactSnippetForAudit(cmd, 240),
             detail: cmd,
             reason,
           },
@@ -347,7 +347,7 @@ function evaluateDeterministicPreToolUse(payload, env = process.env) {
           response,
           "rewrite",
           `rewrite:${rewritten.reason}`,
-          redactSnippetForAudit(cmd, 72),
+          redactSnippetForAudit(cmd, 240),
           policy.passDecision,
         );
       }
@@ -385,6 +385,18 @@ export function handlePreToolUse(payload, env = process.env) {
  * verification ONLY on eligible `force_ask` hits (`0ms` / `$0` on `allow` and hard `deny`).
  * Fails closed to the deterministic `force_ask` response on any error or timeout.
  */
+function buildDecisionGateMeta(gate) {
+  const meta = { status: gate.status };
+  if (gate.model) meta.model = gate.model;
+  if (gate.fallbackFrom) meta.fallbackFrom = gate.fallbackFrom;
+  if (gate.error) meta.error = String(gate.error).slice(0, 120);
+  if (typeof gate.pBenign === "number") meta.pBenign = gate.pBenign;
+  if (typeof gate.pMalicious === "number") meta.pMalicious = gate.pMalicious;
+  if (typeof gate.riskScore === "number") meta.riskScore = gate.riskScore;
+  if (typeof gate.latencyMs === "number") meta.latencyMs = gate.latencyMs;
+  return meta;
+}
+
 export async function handlePreToolUseAsync(payload, env = process.env, opts = {}) {
   const evalRes = evaluateDeterministicPreToolUse(payload, env);
   if (typeof opts.setFallback === "function") {
@@ -425,14 +437,7 @@ export async function handlePreToolUseAsync(payload, env = process.env, opts = {
     finalizeAudit(evalRes, { status: "gate_exception" });
     return evalRes.response;
   }
-  const decisionGateMeta = {
-    status: gate.status,
-    ...(gate.model ? { model: gate.model } : {}),
-    ...(typeof gate.pBenign === "number" ? { pBenign: gate.pBenign } : {}),
-    ...(typeof gate.pMalicious === "number" ? { pMalicious: gate.pMalicious } : {}),
-    ...(typeof gate.riskScore === "number" ? { riskScore: gate.riskScore } : {}),
-    ...(typeof gate.latencyMs === "number" ? { latencyMs: gate.latencyMs } : {}),
-  };
+  const decisionGateMeta = buildDecisionGateMeta(gate);
 
   if (gate.ok && gate.action === "escalate_deny") {
     const escalated = {

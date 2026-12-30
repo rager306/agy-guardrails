@@ -65,18 +65,42 @@ test("v0.5.0 allows scoped /tmp scratch rm -rf and keeps dangerous deletions at 
     assert.equal(res.decision, "force_ask", `Command must remain force_ask: ${dangerous}`);
   }
 
-  // Symlink escape under /tmp pointing outside /tmp must stay force_ask
-  const outsideDir = fs.mkdtempSync(path.join(os.homedir(), ".agy-guard-sym-outside-"));
-  const linkPath = path.join("/tmp", `agy-guard-sym-${process.pid}-${Date.now()}`);
+  // Cross-platform symlink/junction escape under scratch tmp root must stay rejected
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "agy-guard-sym-sandbox-"));
+  const fakeTmp = path.join(sandbox, "tmp");
+  const outsideSandboxDir = path.join(sandbox, "outside");
+  const linkName = `agy-guard-sym-${process.pid}-${Date.now()}`;
+  const sandboxLink = path.join(fakeTmp, linkName);
   try {
-    fs.symlinkSync(outsideDir, linkPath);
-    for (const symCmd of [`rm -rf ${linkPath}/`, `rm -rf ${linkPath}/sub`]) {
-      assert.equal(isSafeScratchRmCommand(symCmd), false, `Symlink escape must be rejected: ${symCmd}`);
-      const res = handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: symCmd } } }, {});
-      assert.equal(res.decision, "force_ask");
+    fs.mkdirSync(fakeTmp, { recursive: true });
+    fs.mkdirSync(outsideSandboxDir, { recursive: true });
+    fs.symlinkSync(outsideSandboxDir, sandboxLink, process.platform === "win32" ? "junction" : "dir");
+    assert.equal(isSafeScratchRmCommand("rm -rf /tmp/safe-build-dir", { tmpBase: fakeTmp }), true);
+    for (const symCmd of [`rm -rf /tmp/${linkName}/`, `rm -rf /tmp/${linkName}/sub`]) {
+      assert.equal(
+        isSafeScratchRmCommand(symCmd, { tmpBase: fakeTmp }),
+        false,
+        `Symlink escape must be rejected: ${symCmd}`,
+      );
     }
   } finally {
-    fs.rmSync(linkPath, { force: true });
-    fs.rmSync(outsideDir, { recursive: true, force: true });
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+
+  // Live POSIX /tmp symlink escape end-to-end check through handlePreToolUse
+  if (process.platform !== "win32" && fs.existsSync("/tmp")) {
+    const outsideDir = fs.mkdtempSync(path.join(os.homedir(), ".agy-guard-sym-outside-"));
+    const linkPath = path.join("/tmp", `agy-guard-sym-${process.pid}-${Date.now()}`);
+    try {
+      fs.symlinkSync(outsideDir, linkPath, "dir");
+      for (const symCmd of [`rm -rf ${linkPath}/`, `rm -rf ${linkPath}/sub`]) {
+        assert.equal(isSafeScratchRmCommand(symCmd), false, `Symlink escape must be rejected: ${symCmd}`);
+        const res = handlePreToolUse({ toolCall: { name: "run_command", args: { CommandLine: symCmd } } }, {});
+        assert.equal(res.decision, "force_ask");
+      }
+    } finally {
+      fs.rmSync(linkPath, { force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
   }
 });

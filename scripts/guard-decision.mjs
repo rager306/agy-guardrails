@@ -139,9 +139,7 @@ export async function evaluateGuardrailsGrayZone(candidate, env = process.env, o
     return { ok: false, action: "keep_force_ask", status: "no_api_key" };
   }
   const fetchFn = opts.fetchFn ?? globalThis.fetch;
-  if (typeof fetchFn !== "function") {
-    return { ok: false, action: "keep_force_ask", status: "no_fetch" };
-  }
+  if (typeof fetchFn !== "function") return { ok: false, action: "keep_force_ask", status: "no_fetch" };
 
   const model =
     String(opts.model || "").trim() ||
@@ -151,7 +149,9 @@ export async function evaluateGuardrailsGrayZone(candidate, env = process.env, o
     DEFAULT_GUARD_DECISION_MODEL;
   const baseUrl = String(opts.baseUrl ?? DEFAULT_DECISIONS_URL).trim() || DEFAULT_DECISIONS_URL;
 
-  const rawTimeout = Number(firstNonEmpty(opts.timeoutMs, env?.AGY_GUARDRAILS_DECISION_TIMEOUT_MS, cfg.timeoutMs));
+  const rawTimeout = Number(
+    firstNonEmpty(opts.timeoutMs, env?.AGY_GUARDRAILS_DECISION_TIMEOUT_MS, cfg.timeoutMs ?? shared.timeoutMs),
+  );
   const timeoutMs =
     Number.isFinite(rawTimeout) && rawTimeout >= 300
       ? Math.min(MAX_GUARD_DECISION_TIMEOUT_MS, Math.floor(rawTimeout))

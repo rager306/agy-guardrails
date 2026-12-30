@@ -188,11 +188,24 @@ function resolveBoolFeature(envVal, repoVal, presetVal) {
   return parseBoolEnv(envVal, base);
 }
 
-function resolveEnumValue(raw, validSet, fallback) {
-  const cand = String(raw || fallback)
-    .trim()
-    .toLowerCase();
-  return validSet.has(cand) ? cand : fallback;
+function resolveEnumValue(raw, validSet, fallback, diag = null) {
+  if (raw == null || String(raw).trim() === "") return fallback;
+  const cand = String(raw).trim().toLowerCase();
+  if (validSet.has(cand)) return cand;
+  if (diag?.warnings && diag?.fieldName) {
+    diag.warnings.push(`Invalid ${diag.fieldName}="${cand}"; using "${fallback}".`);
+  }
+  return fallback;
+}
+
+function collectInvalidRegexWarnings(patterns, fieldName, warnings) {
+  for (const pat of patterns) {
+    try {
+      new RegExp(pat, "i");
+    } catch (err) {
+      warnings.push(`Invalid regex in ${fieldName} (${pat}): ${String(err?.message || err)}`);
+    }
+  }
 }
 
 function parseBoundedNumber(raw, min, max, fallback) {
@@ -348,8 +361,25 @@ export function loadStageLock(wsRoot, repoCfg = null) {
 
 export function loadPolicy(wsRoot = "", env = process.env) {
   const repoCfg = loadRepoGuardrailsConfig(wsRoot);
-  const mode = resolveEnumValue(pickModeRaw(env, repoCfg), VALID_MODES, DEFAULT_POLICY.mode);
-  const profile = resolveEnumValue(pickProfileRaw(env, repoCfg), VALID_PROFILES, DEFAULT_POLICY.profile);
+  const policyWarnings = [];
+  const mode = resolveEnumValue(pickModeRaw(env, repoCfg), VALID_MODES, DEFAULT_POLICY.mode, {
+    fieldName: "mode",
+    warnings: policyWarnings,
+  });
+  const profile = resolveEnumValue(pickProfileRaw(env, repoCfg), VALID_PROFILES, DEFAULT_POLICY.profile, {
+    fieldName: "profile",
+    warnings: policyWarnings,
+  });
+  const denyCommands = filterNonEmptyStrings(repoCfg?.denyCommands);
+  const denyPaths = filterNonEmptyStrings(repoCfg?.denyPaths);
+  const sensitiveFilePatterns = resolveSensitivePatterns(repoCfg);
+  collectInvalidRegexWarnings(denyCommands, "denyCommands", policyWarnings);
+  collectInvalidRegexWarnings(denyPaths, "denyPaths", policyWarnings);
+  collectInvalidRegexWarnings(
+    filterNonEmptyStrings(repoCfg?.sensitiveFilePatterns),
+    "sensitiveFilePatterns",
+    policyWarnings,
+  );
   return {
     mode,
     profile,
@@ -357,10 +387,11 @@ export function loadPolicy(wsRoot = "", env = process.env) {
     ...resolveFeatureFlags(repoCfg, env, PROFILE_PRESETS[profile]),
     ...resolveClobberSettings(repoCfg, env),
     disabledRules: collectDisabledRules(repoCfg, env),
-    denyCommands: filterNonEmptyStrings(repoCfg?.denyCommands),
-    denyPaths: filterNonEmptyStrings(repoCfg?.denyPaths),
+    denyCommands,
+    denyPaths,
     stageLock: loadStageLock(wsRoot, repoCfg),
-    sensitiveFilePatterns: resolveSensitivePatterns(repoCfg),
+    sensitiveFilePatterns,
+    policyWarnings,
   };
 }
 
