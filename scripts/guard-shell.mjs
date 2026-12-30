@@ -205,29 +205,32 @@ function isSimpleSafeRmText(raw) {
   return !UNSAFE_RM_CHARS_RE.test(raw);
 }
 
-function staysInsideCanonicalTmp(tok) {
-  const tmpRoot = canonicalizePath("/tmp");
-  const resolved = canonicalizePath(tok);
-  return resolved.startsWith(`${tmpRoot}${path.sep}`);
+function staysInsideCanonicalTmp(tok, tmpBase = "/tmp") {
+  const tmpRoot = canonicalizePath(tmpBase);
+  const resolved = canonicalizePath(path.join(tmpBase, tok.slice(5)));
+  const prefix = tmpRoot.endsWith(path.sep) ? tmpRoot : `${tmpRoot}${path.sep}`;
+  if (process.platform === "win32") return resolved.toLowerCase().startsWith(prefix.toLowerCase());
+  return resolved.startsWith(prefix);
 }
 
-function isSafeTmpPath(tok) {
+function isSafeTmpPath(tok, tmpBase) {
   if (!SAFE_TMP_SUBPATH_RE.test(tok)) return false;
   if (tok.split("/").includes("..")) return false;
-  return staysInsideCanonicalTmp(tok);
+  return staysInsideCanonicalTmp(tok, tmpBase);
 }
 
-function isValidRmArg(tok) {
-  return tok.startsWith("-") ? SAFE_RM_FLAGS.has(tok) : isSafeTmpPath(tok);
+function isValidRmArg(tok, tmpBase) {
+  return tok.startsWith("-") ? SAFE_RM_FLAGS.has(tok) : isSafeTmpPath(tok, tmpBase);
 }
 
-export function isSafeScratchRmCommand(cmd) {
+export function isSafeScratchRmCommand(cmd, opts = {}) {
   const raw = String(cmd || "").trim();
   if (!isSimpleSafeRmText(raw)) return false;
   const tokens = raw.split(/\s+/).filter(Boolean);
   if (tokens.length < 3 || tokens[0] !== "rm") return false;
   const args = tokens.slice(1);
-  return args.every(isValidRmArg) && args.some((t) => !t.startsWith("-"));
+  const tmpBase = typeof opts?.tmpBase === "string" && opts.tmpBase ? opts.tmpBase : "/tmp";
+  return args.every((t) => isValidRmArg(t, tmpBase)) && args.some((t) => !t.startsWith("-"));
 }
 
 function shouldSkipDestructiveRule(rule, ignored, active) {
