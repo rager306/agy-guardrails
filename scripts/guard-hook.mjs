@@ -112,6 +112,25 @@ function matchesActivePathList(patterns, ruleId, targetAbs, ctx) {
   return isSensitiveTargetPath(targetAbs, patterns, ctx.wsRoot);
 }
 
+function isExemptWriteTarget(policy, wsRoot, targetAbs) {
+  if (!targetAbs) return false;
+  const exempt = policy.exemptPaths;
+  if (!Array.isArray(exempt) || exempt.length === 0) return false;
+  return isSensitiveTargetPath(targetAbs, exempt, wsRoot);
+}
+
+function shouldFlagSensitiveWrite(ctx, targetAbs) {
+  if (!ctx.policy.guardSensitiveFiles || !targetAbs) return false;
+  if (ctx.exemptTarget || ctx.isRuleDisabled("sensitive-file")) return false;
+  return isSensitiveTargetPath(targetAbs, ctx.policy.sensitiveFilePatterns, ctx.wsRoot);
+}
+
+function shouldCheckClobberWrite(ctx, targetAbs, isOverwrite, content) {
+  if (!ctx.policy.guardDirtyOverwrite || !isOverwrite) return false;
+  if (ctx.exemptTarget || !targetAbs) return false;
+  return typeof content === "string";
+}
+
 function matchBlockedWritePath(ctx, targetAbs, targetBase) {
   if (!targetAbs) return null;
   if (matchesActivePathList(ctx.policy.denyPaths, "deny-path", targetAbs, ctx)) {
@@ -198,12 +217,14 @@ function evaluateDeterministicPreToolUse(payload, env = process.env) {
       }
     }
 
-    if (
-      policy.guardSensitiveFiles &&
-      !isRuleDisabled("sensitive-file") &&
-      targetAbs &&
-      isSensitiveTargetPath(targetAbs, policy.sensitiveFilePatterns, wsRoot)
-    ) {
+    const writeCtx = {
+      policy,
+      wsRoot,
+      isRuleDisabled,
+      exemptTarget: isExemptWriteTarget(policy, wsRoot, targetAbs),
+    };
+
+    if (shouldFlagSensitiveWrite(writeCtx, targetAbs)) {
       const response = enforce
         ? {
             decision: "force_ask",
@@ -239,7 +260,7 @@ function evaluateDeterministicPreToolUse(payload, env = process.env) {
     }
 
     const isOverwrite = FULL_WRITE_TOOLS.has(toolName) && args?.Overwrite !== false && args?.Append !== true;
-    if (policy.guardDirtyOverwrite && isOverwrite && targetAbs && typeof content === "string") {
+    if (shouldCheckClobberWrite(writeCtx, targetAbs, isOverwrite, content)) {
       const clobber = checkDirtyOrLargeShrink(targetAbs, content, policy);
       if (clobber && !isRuleDisabled(clobber.code)) {
         const reason = `[agy-guardrails@${PLUGIN_VERSION}] Anti-clobber (${clobber.code}): ${clobber.reason}`;
