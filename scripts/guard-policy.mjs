@@ -6,7 +6,24 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  computeRelativePathForBoundary,
+  isLiteralPathRule,
+  isPathWithinPrefix,
+  matchesAnyPathPattern,
+  matchesPathPattern,
+  normalizePathForBoundary,
+} from "./guard-paths.mjs";
 import { canonicalizePath, isLikelyBinaryFile, isWslUncPath, readJsonFileSafe, stripBom } from "./guard-runtime.mjs";
+
+export {
+  computeRelativePathForBoundary,
+  isLiteralPathRule,
+  isPathWithinPrefix,
+  matchesAnyPathPattern,
+  matchesPathPattern,
+  normalizePathForBoundary,
+};
 
 export const DEFAULT_POLICY = Object.freeze({
   mode: "enforce", // "enforce" | "audit" | "off"
@@ -25,6 +42,7 @@ export const DEFAULT_POLICY = Object.freeze({
   disabledRules: Object.freeze([]),
   denyCommands: Object.freeze([]),
   denyPaths: Object.freeze([]),
+  exemptPaths: Object.freeze([]),
   sensitiveFilePatterns: Object.freeze([
     "(?:^|/)\\.env(?:\\.(?!example$|sample$|template$)[^/]+)?$",
     "(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)$",
@@ -198,8 +216,9 @@ function resolveEnumValue(raw, validSet, fallback, diag = null) {
   return fallback;
 }
 
-function collectInvalidRegexWarnings(patterns, fieldName, warnings) {
+function collectInvalidRegexWarnings(patterns, fieldName, warnings, skipLiteralPaths = false) {
   for (const pat of patterns) {
+    if (skipLiteralPaths && isLiteralPathRule(pat)) continue;
     try {
       new RegExp(pat, "i");
     } catch (err) {
@@ -372,13 +391,18 @@ export function loadPolicy(wsRoot = "", env = process.env) {
   });
   const denyCommands = filterNonEmptyStrings(repoCfg?.denyCommands);
   const denyPaths = filterNonEmptyStrings(repoCfg?.denyPaths);
+  const exemptPaths = [
+    ...new Set([...filterNonEmptyStrings(repoCfg?.exemptPaths), ...filterNonEmptyStrings(repoCfg?.allowPaths)]),
+  ];
   const sensitiveFilePatterns = resolveSensitivePatterns(repoCfg);
   collectInvalidRegexWarnings(denyCommands, "denyCommands", policyWarnings);
-  collectInvalidRegexWarnings(denyPaths, "denyPaths", policyWarnings);
+  collectInvalidRegexWarnings(denyPaths, "denyPaths", policyWarnings, true);
+  collectInvalidRegexWarnings(exemptPaths, "exemptPaths", policyWarnings, true);
   collectInvalidRegexWarnings(
     filterNonEmptyStrings(repoCfg?.sensitiveFilePatterns),
     "sensitiveFilePatterns",
     policyWarnings,
+    true,
   );
   return {
     mode,
@@ -389,6 +413,7 @@ export function loadPolicy(wsRoot = "", env = process.env) {
     disabledRules: collectDisabledRules(repoCfg, env),
     denyCommands,
     denyPaths,
+    exemptPaths,
     stageLock: loadStageLock(wsRoot, repoCfg),
     sensitiveFilePatterns,
     policyWarnings,
@@ -437,31 +462,6 @@ export function scanTextForSecrets(text, extraRules = []) {
   return findings;
 }
 
-function isInsideBaseDir(rel) {
-  if (!rel) return false;
-  if (rel.startsWith("..")) return false;
-  return !path.isAbsolute(rel);
-}
-
-function addRelCandidate(candidates, baseDir, targetAbs) {
-  const rel = path.relative(baseDir, targetAbs).replace(/\\/g, "/");
-  if (isInsideBaseDir(rel)) candidates.add(rel);
-}
-
-function addCanonicalCandidates(candidates, raw, wsRoot) {
-  const canon = canonicalizePath(raw);
-  candidates.add(canon.replace(/\\/g, "/"));
-  if (wsRoot && !isWslOnWindows(wsRoot)) addRelCandidate(candidates, canonicalizePath(wsRoot), canon);
-}
-
-function collectSensitivePathCandidates(raw, wsRoot) {
-  const absResolved = path.resolve(raw);
-  const candidates = new Set([raw.replace(/\\/g, "/"), absResolved.replace(/\\/g, "/")]);
-  if (!isWslOnWindows(raw)) addCanonicalCandidates(candidates, raw, wsRoot);
-  if (wsRoot) addRelCandidate(candidates, path.resolve(wsRoot), absResolved);
-  return candidates;
-}
-
 function testPatternSafe(pat, text) {
   try {
     return new RegExp(pat, "i").test(text);
@@ -470,20 +470,13 @@ function testPatternSafe(pat, text) {
   }
 }
 
-function matchesAnyRegex(norm, patterns) {
-  for (const pat of patterns) {
-    if (testPatternSafe(pat, norm)) return true;
-  }
-  return false;
-}
-
-export function isSensitiveTargetPath(targetPath, patterns = DEFAULT_POLICY.sensitiveFilePatterns, wsRoot = "") {
-  const raw = String(targetPath || "").trim();
-  if (!raw) return false;
-  for (const norm of collectSensitivePathCandidates(raw, wsRoot)) {
-    if (matchesAnyRegex(norm, patterns)) return true;
-  }
-  return false;
+export function isSensitiveTargetPath(
+  targetPath,
+  patterns = DEFAULT_POLICY.sensitiveFilePatterns,
+  wsRoot = "",
+  opts = {},
+) {
+  return matchesAnyPathPattern(targetPath, patterns, wsRoot, opts);
 }
 
 export function isProtectedConfigModification(targetPath) {

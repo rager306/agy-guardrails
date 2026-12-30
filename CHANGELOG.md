@@ -2,6 +2,14 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.7.0] - 2026-12-30
+
+### Added
+- **Strict directory-segment boundary path prefix matching (`scripts/guard-paths.mjs`, `scripts/guard-policy.mjs`, `scripts/guard-hook.mjs`):**
+  - Added cross-platform path normalization (`normalizePathForBoundary`) and segment-bounded prefix checks (`isPathWithinPrefix`, `matchesPathPattern`, `matchesAnyPathPattern`) across `denyPaths`, `stageLockedPaths`, and opt-in `exemptPaths` / `allowPaths` (scoped strictly to non-secret `sensitive-file` and anti-clobber prompts; never bypassing `denyPaths`, `stage-locked-path`, or `blockSecrets`).
+  - Prevents sibling-prefix false matches (`plugins-evil/` vs `plugins/`, `src-old/` vs `src/`, `my-plugins/` vs `plugins/`) across POSIX and Windows (`/` vs `\`, case-insensitivity on `win32`, trailing slashes, and lexical `..` traversal) while preserving full regex rule compatibility.
+  - Clean-room Node `>= 20` ESM implementation (segment-boundary path matching inspired by `Domush/antigravity-plugin-context-mode`, MIT).
+
 ## [0.6.1] - 2026-12-30
 
 ### Fixed
