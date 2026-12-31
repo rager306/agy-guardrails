@@ -2,6 +2,11 @@
 
 All notable changes to `agy-guardrails` are documented in this file.
 
+## [0.7.1] - 2026-12-31
+
+### Fixed
+- **Raised `PreToolUse` hook timeout headroom (`hooks.json`):** Increased `hooks.json` `timeout` from `5s` to `10s` while keeping the internal JS watchdog and decision deadline at `4.5s`, preventing Node ESM cold-start spikes under CPU load from hitting Antigravity's fail-open hook timeout (`#2758`).
+
 ## [0.7.0] - 2026-12-30
 
 ### Added
